@@ -4,12 +4,12 @@
 
 ## 版本与通道
 
-- Bridge 版本：`0.21.0`（Git 标签 `v0.21.0`）
+- Bridge 版本：`0.21.1`（Git 标签 `v0.21.1`）
 - FairyGUI 插件 ID：`com.fgui.agent-bridge`
 - 代码与安装源：[Henry22Chen/fgui-agent-bridge](https://github.com/Henry22Chen/fgui-agent-bridge)；业务工程只安装插件与 Skill 快照
 - 队列协议：`2.0`
 - FairyGUI Editor 基线：`6.1.4`
-- MCP 工具数：123；`fgui_status`、`fgui_use_project` 和 `fgui_diagnostics` 为 Python 本地能力
+- MCP 工具数：124；`fgui_status`、`fgui_use_project` 和 `fgui_diagnostics` 为 Python 本地能力
 - 传输：MCP stdio；底层为目标工程 `.agent/` 下的本地 JSON 文件队列
 - 实例目录：`.agent/instances/<PID>-<启动时间>/` 内的 `requests`、`processing`、`responses` 和 `status.json`；根目录 `.agent/status.json` 只作诊断快照，`.agent/bridge.log` 为日志
 - Windows 校验插件当前工程路径、`editorProcessId`、`editorProcessStartedAt` 和真实进程 exe；启动时间是 UTC `yyyyMMddHHmmssfffffff` 文本，避免 PID 复用与浮点精度损失
@@ -40,8 +40,9 @@
 | `fgui_get_active_document` / `fgui_get_tree` | 无 / `max_depth` | 读取活动文档或对象树 |
 | `fgui_select_object` / `fgui_set_property` | ID、路径或唯一名称 | 选择对象或修改白名单属性 |
 | `fgui_replace_object_resource` | target、resource_url、expected_type、state?、save? | 原生替换 Image/Loader 或直属组件实例，expected_type 可为 image/component；默认保留尺寸，实例返回前后覆盖清单；不支持 Button state |
+| `fgui_convert_object` | target、target_resource_url 或 target_type、preserve_size=true、save=false | 就地转换直属 image/loader/component/loader3d（转为 component/image 资源或原生 loader/loader3d），保留稳定 ID、层级、外层属性及 Gear/Relation，诊断受影响的 customProperties |
 | `fgui_get_text_style` / `fgui_set_text_style` | target、style、save? | 读取或设置文本对象样式并回读 |
-| `fgui_create_object` | `object_type`, name?, x/y/width/height?, insert_index?, group_member_ids?, save=false | 创建 text/richtext/inputtext/loader/list/group/graph；保存 group 必须指定成员 |
+| `fgui_create_object` | `object_type`, name?, x/y/width/height?, insert_index?, group_member_ids?, save=false | 创建 text/richtext/inputtext/loader/loader3d/list/group/graph；保存 group 必须指定成员 |
 | `fgui_duplicate_objects` | targets、offset?、naming_policy=auto_rename、names?、external_references=reject、refs?、save=false | 根下对象复制；组闭包展开、内部引用重映射、多对象别名；详见[对象结构编辑](object-structure.md) |
 | `fgui_get_child_order` / `fgui_reorder_objects` | 无 / ordered_ids、save=false | 读取全部直属对象的 child index 顺序；完整清单重排，拒绝重复/遗漏/外来 ID |
 | `fgui_set_properties` | target、`properties`、save=false | 一次预检和批量写入白名单属性；尺寸忽略 Pivot 位移，坐标最后应用 |
@@ -64,25 +65,25 @@
 | `fgui_get_mask_settings` / `fgui_set_mask_settings` | 当前根，无 target；修改 settings, save=false | maskId、reversedMask，空 ID 清除；引用必须是直属对象 |
 | `fgui_get_group` / `fgui_set_group` | target；修改 `group_id`, save=false | 设置同层分组，空串解除，拒绝循环 |
 | `fgui_get_relations` / `fgui_add_relation` / `fgui_remove_relation` | target；修改 `relation_type`, `relation_target_id=parent`, `use_percent=false`（add）, save=false | 读取可用类型；增删单条关系并保留同目标其它关系，拒绝循环和继承只读关系 |
-| `fgui_get_loader` / `fgui_set_loader` | target；修改 `settings`, save=false | 二维 Loader：`fill`、`align/vAlign`、`autoSize`、`shrinkOnly`、`useResize` |
+| `fgui_get_loader` / `fgui_set_loader` | target；修改 `settings`, save=false | Loader 与 Loader3D 布局：`fill`、`align/vAlign`、`autoSize`、`shrinkOnly`（二维 Loader 另支持 `useResize`） |
 | `fgui_verify_document` | `max_depth`, target?, `expected?`, `read_xml=true`, `include_tree?` | 无 expected 为快照；有 expected 时默认省略树，仅比对 Editor/磁盘 XML |
 | `fgui_insert_object` / `fgui_remove_object` | 资源 URL、坐标 / 目标 | 插入已有资源或删除非根对象 |
 | `fgui_get_loader3d` / `fgui_set_loader3d` | 对象定位；读取 `include_asset_info=true`；修改 `resource_url?`, `animation_name?`, `skin_name?`, `playing?`, `loop?`, `frame?`, `save=false`, `verify=true`, `skip_name_validation=false`, `fix_spine=true` | 读取/修改直属 Loader3D 的包内 Spine；省略保持，空字符串清除 |
 | `fgui_fix_spine_anchor` | `url?` 或 `package_name` + `item_name/item_path` | 修复 Spine 包围盒、锚点及 PMA，保存包元数据 |
 | `fgui_capture_document` | `scale=1`, `expected_document_url?` | 当前组件 PNG；MCP 返回图像块，CLI 返回文件元数据 |
-| `fgui_get_controllers` / `fgui_create_controller` | 无 / `name`, `page_names?`, `save=false` | 读取根控制器/页面/当前页；创建空或有初始页面的控制器 |
+| `fgui_get_controllers` / `fgui_create_controller` | 无 / `name`, `page_names?`, `page_remarks?`, `save=false` | 读取根控制器/页面（含 remark）/当前页；创建空或带初始页面及备注的控制器 |
 | `fgui_get_controller_references` | controller_name、page_id? | 项目组件/打开文档只读引用预览，返回 complete、unknown 和影响文档 |
 | `fgui_rename_controller` / `fgui_remove_controller` | controller_name、name（改名）、reference_policy=reject/local、save=false | 默认拒绝引用；local 同步本地改名或清理完整引用；外部/未知拒绝 |
 | `fgui_remove_controller_page` | controller_name、page_id、reference_policy、replacement_page_id?、save=false | 保留其它 ID；最后一页拒绝，首页/当前页需显式替代页 |
 | `fgui_reorder_controller_pages` / `fgui_reorder_controller_actions` | controller_name、ordered_page_ids / ordered_indices、save=false | 完整全序，保留原对象/页面 ID；不执行联动 |
-| `fgui_add_controller_page` / `fgui_rename_controller_page` | `controller_name`, `name`, `save=false`；重命名另需页面定位 | 末尾追加或保留 ID 改名 |
+| `fgui_add_controller_page` / `fgui_rename_controller_page` | `controller_name`, `name`, `remark?`(仅 add), `save=false`；重命名另需页面定位 | 末尾追加（可带备注）或保留 ID 改名 |
 | `fgui_set_controller_page` | `controller_name`, `page_id/page_name/page_index` 三选一, `save=false` | 原生切页，应用 Gear/联动，不修改 homePage |
 | `fgui_get_component_instance` | object_id/object_path/object_name 三选一 | 读取直属实例的控制器、exported/alias、覆盖页和自定义属性覆盖/实际值 |
 | `fgui_set_component_instance_controller` | target、controller_name、page_id/page_name/page_index 三选一、save=false | 为已导出的控制器设置实例覆盖，只保存父文档 |
 | `fgui_set_component_instance_property` | target、child_path、property_id=0/1、value（字符串）、save=false | 已暴露文本/图标的实例覆盖；内部点分路径；空串可用，null 拒绝 |
 | `fgui_get_component_properties` | 无 | 当前根组件的文本/图标属性定义 |
 | `fgui_upsert_component_property` / `fgui_remove_component_property` | child_path、property_id=0/1、save=false；upsert 另传 label? | 创建/修改/删除定义映射；省略 label 保留，空串清空；不删除内部元件 |
-| `fgui_set_controller_properties` | controller_name、settings={exported?,alias?,homePageType?,homePage?,autoRadioGroupDepth?}、save=false | 当前根控制器导出、备注、首页规则与自动单选层级；保留当前预览页 |
+| `fgui_set_controller_properties` | controller_name、settings={exported?,alias?,homePageType?,homePage?,autoRadioGroupDepth?,pageRemarks?}、save=false | 当前根控制器导出、备注、首页规则、自动单选层级与页面备注（pageRemarks 按 pageId 映射，空串清空）；保留当前预览页 |
 | `fgui_get_gears` / `fgui_set_gear` | 对象定位；修改 `gear_type`, `controller_name`, `default_value?`, `page_values?`, `visible_page_ids?`, `positions_in_percent?`, `tween?`, `condition?`, `save=false` | 十类结构化配置、当前实际状态；完整替换页面值，缓动是保留省略字段的补丁 |
 | `fgui_remove_gear` | gear_type、对象定位、save=false | 删除整项配置并解绑；普通显示值保持，实际显隐按剩余 Gear 重算 |
 | `fgui_get_controller_actions` / `fgui_upsert_controller_action` / `fgui_remove_controller_action` | `controller_name`；upsert 另传 `action`, `action_index?`, `save=false`；remove 必传索引 | 读取联动及可用目标页面；省略索引追加，指定索引替换或删除单条 |
@@ -147,7 +148,7 @@
 正式子命令包括：
 
 - 基础：`status`、`ping`、`project`、`packages`、`items`、`open`、`active`、`tree`、`select`、`set`、`insert`、`remove`
-- 对象结构：`duplicate-objects TARGETS_JSON`、`get-child-order`、`reorder-objects ORDERED_IDS_JSON`；复制支持偏移/名称/引用策略和多对象别名，写入支持 `--save`。
+- 对象结构：`duplicate-objects TARGETS_JSON`、`get-child-order`、`reorder-objects ORDERED_IDS_JSON`、`convert-object`；复制支持偏移/名称/引用策略和多对象别名，转换支持 `--target-resource-url` / `--target-type` 及 `--no-preserve-size`，写入支持 `--save`。
 - 根容器：`get-container-settings`、`set-container-settings SETTINGS_JSON --save`，不带 target。扩展滚动沿用 `get/set-scroll-settings --path root` 或直属 List 定位。
 - 资源：`create-component`、`create-button`、`import-image`、`import-font`、`import-sound`、`create-movieclip`、`get-movieclip`、`update-movieclip`、`remove-movieclip`、`get-loader3d`、`set-loader3d`、`fix-spine-anchor`
 - Transition：`transitions`、`get-transition`、`upsert-transition`、`remove-transition`、`add-transition-item`、`update-transition-item`、`remove-transition-item`

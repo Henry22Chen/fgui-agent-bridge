@@ -20,9 +20,9 @@
 
 主要拒绝码：`controller_referenced`、`external_references`、`unknown_references`、`last_page`、`default_page`、`selected_page`、`invalid_order`、`invalid_home_page`。外部/未知拒绝优先于引用清理，不存在绕过开关。
 
-## 首页与当前预览页
+## 首页、页面备注与当前预览页
 
-`fgui_set_controller_properties` 扩展 `homePageType`、`homePage`、`autoRadioGroupDepth`，仍支持 exported/alias。省略保持；autoRadioGroupDepth 是布尔值。
+`fgui_set_controller_properties` 支持 `exported`、`alias`、`homePageType`、`homePage`、`autoRadioGroupDepth` 与 `pageRemarks`（`{pageId: remark}` 映射，空串清空备注，不含控制字符；0.21.1 起）。`fgui_get_controllers` 返回每页 `remark`；`fgui_create_controller` 支持 `page_remarks`、`fgui_add_controller_page` 支持 `remark`，`save=true` 均校验磁盘 XML `<remark>` 子节点。省略保持；autoRadioGroupDepth 是布尔值。
 
 | homePageType | homePage |
 |---|---|

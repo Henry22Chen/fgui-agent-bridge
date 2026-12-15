@@ -50,6 +50,10 @@ duplicate_objects 不允许操作级单一 ref。使用 params.refs 按源 ID �
 
 补充真实 document_url、expected_revision、唯一 operation_key；禁止单步 save，整批保存。重排清单仍须覆盖执行到该步骤时的所有对象。dry_run 只检查静态结构和已有引用，不能完整模拟前序创建后的原生布局和数量；失败保留已执行前缀，先查回执。
 
+## 就地类型转换（0.21.1）
+
+`fgui_convert_object(target, target_resource_url? | target_type?, preserve_size=true, save=false)` 用于在不破坏稳定 ID、显示层级（childIndex）、外层几何/外观属性及 Gear/Relation 的前提下，将直属 `image`/`loader`/`component`/`loader3d` 就地转换为目标 `ui://`（component/image）资源实例或原生 `loader`/`loader3d`（例如把 `loader` 转为组件实例）。跨 `image` 转换时 `touchable` 按目标类型原生语义变化（`image` 恒为 `false`）。禁止把组件转换为当前文档自身；若根组件 `customProperties` 引用了该对象路径，结果在 `affectedCustomProperties` 与 `warnings` 中提示，不静默删除定义。支持批量（`convert_object`）与 CLI `convert-object`。
+
 ## CLI
 
 ```bash
@@ -57,6 +61,7 @@ fgui-agent get-child-order
 fgui-agent duplicate-objects '[{"id":"groupId"}]' --offset-x 200 --save
 fgui-agent duplicate-objects '[{"id":"objectId"}]' --external-references preserve --names '{"objectId":"NewName"}' --save
 fgui-agent reorder-objects '["firstId","secondId","lastId"]' --save
+fgui-agent convert-object --id n17_lk0z --target-resource-url ui://pkg/FrameComponent --save
 ```
 
 编辑器设计态的叠放、保存 XML、原生发布和游戏实际渲染是不同证据。工具不改变游戏运行时排序代码，也不把普通结构操作描述为完整事务。

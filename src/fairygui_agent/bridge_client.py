@@ -259,6 +259,24 @@ class BridgeClient:
         if action == "apply_batch" and isinstance((params or {}).get("operations"), list):
             requested.update(op.get("action") for op in params["operations"] if isinstance(op, dict) and isinstance(op.get("action"), str))
         list_operations = (params or {}).get("operations", []) if action == "apply_batch" else [{"action": action, "params": params or {}}]
+        object_ext_required: set[str] = set()
+        if "convert_object" in requested:
+            object_ext_required.add("convert_object")
+        for op in list_operations:
+            if not isinstance(op, dict) or not isinstance(op.get("params"), dict):
+                continue
+            op_action, fields = op.get("action"), op["params"]
+            if op_action == "create_object" and str(fields.get("objectType", "")).lower() == "loader3d":
+                object_ext_required.add("create_loader3d")
+            if op_action == "create_controller" and "pageRemarks" in fields:
+                object_ext_required.add("controller_page_remarks")
+            if op_action == "add_controller_page" and "remark" in fields:
+                object_ext_required.add("controller_page_remarks")
+            if op_action == "set_controller_properties" and isinstance(fields.get("settings"), dict) and "pageRemarks" in fields["settings"]:
+                object_ext_required.add("controller_page_remarks")
+        missing = object_ext_required - set(status.get("capabilities", []))
+        if missing:
+            raise BridgeError(f"FairyGUI Agent Bridge 缺少对象创建/转换或控制器备注能力：{', '.join(sorted(missing))}，请同步并重新加载 0.21.1 或更高版本插件。")
         gear_required: set[str] = set()
         if "remove_gear" in requested:
             gear_required.add("remove_gear")

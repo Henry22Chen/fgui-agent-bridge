@@ -54,7 +54,7 @@ description: 当通过 MCP、CLI 或源码使用和维护独立 FGUI Agent Bridg
 - 已授权的界面任务可自主选择源 XML 编辑，无需另行申请许可；只读分析可直接读取 XML。Editor 持有目标文档时，先 `fgui_begin_external_edit` 交接干净文档，写入后 `fgui_finish_external_edit` 在完整快照未变时重载并回读；确认无人持有或独占隔离工程时可离线编辑并检查 XML/ID/引用。不得仅凭 MCP 离线判断无人持有，不覆盖用户未保存内容或并发变化。完整流程与缺口报告见[编辑计划](references/editing-plans.md)。调用计时看 `fgui_diagnostics`。
 
 - 新建组件使用 `fgui_create_component`，明确包、目录、名称、宽高、导出状态和冲突策略。
-- 原生 Text/RichText/InputText/Loader/List/Group/Graph 使用 `fgui_create_object`，创建到当前文档根下。保存分组必须传 `group_member_ids`，分组边界由成员决定；默认不保存，无完整结构撤销。
+- 原生 Text/RichText/InputText/Loader/Loader3D/List/Group/Graph 使用 `fgui_create_object`，创建到当前文档根下。保存分组必须传 `group_member_ids`，分组边界由成员决定；默认不保存，无完整结构撤销。
 - 已配置对象使用 `fgui_duplicate_objects` 复制根下直属对象；组自动展开成员，内部 Relation/groupId 重映射，外部引用默认拒绝、显式 preserve 保留。用 `refs={源ID:别名}` 声明多个批量结果，不能冒用单一 create ref。先 `fgui_get_child_order` 读取全序，再 `fgui_reorder_objects` 提交覆盖全部对象的 ID 清单；详见[对象结构编辑](references/object-structure.md)。
 - 图片、字体与声音导入使用绝对本地路径（`fgui_import_image` / `fgui_import_font` / `fgui_import_sound`）；`replace` 是磁盘覆盖，不能由文档放弃回滚。
 - 动画编辑先用 `fgui_list_transitions` / `fgui_get_transition` 读取，再用 `fgui_upsert_transition` 进行整段声明式更新，或用关键帧原子工具局部修改；时间单位是 frame。全部原生 Transition 轨道均使用类型化 JSON。
@@ -62,11 +62,11 @@ description: 当通过 MCP、CLI 或源码使用和维护独立 FGUI Agent Bridg
 - 用 `fgui_preview_animation` 播放、暂停、停止、跳帧或查询 Transition/MovieClip 预览状态。预览不保存，不能把预览状态描述为资源默认属性。
 - 已有按钮用 `fgui_get/set_button_settings` 区分当前定义和直属实例覆盖；状态图用 `fgui_get/set_button_state_resources`，只编辑唯一原生映射，空 Image 经 Editor 转空 Loader 并返回转换记录。字段、清除和作用域见[按钮编辑](references/button-settings.md)。
 - 按钮状态图顺序固定为 `up/down/over/selectedOver/disabled/selectedDisabled`，非空值必须是工程内图片 `ui://` URL。
-- 资源替换：替换显示对象引用的资源使用 `fgui_replace_object_resource`（支持 Image、Loader 和直属组件实例，不支持 Button 状态资源切换），支持 `expected_type=image/component` 校验，默认保留尺寸；组件内部覆盖遵循 Editor 替换语义并返回前后清单，保存核对完整 XML。
+- 资源替换与对象转换：同类型替换显示对象资源使用 `fgui_replace_object_resource`（支持 Image、Loader 和直属组件实例，不支持 Button 状态资源切换），支持 `expected_type=image/component` 校验，默认保留尺寸；组件内部覆盖遵循 Editor 替换语义并返回前后清单，保存核对完整 XML。需要跨类型就地转换直属对象（如 `loader`/`image` 转 `component` 实例，或转为原生 `loader`/`loader3d`）时使用 `fgui_convert_object`，保留稳定 ID、显示层级、外层几何与 Gear/Relation，并对受影响的根组件自定义属性给出提醒。
 - 文本样式：使用 `fgui_get_text_style` / `fgui_set_text_style` 编辑字体、颜色、描边/阴影开关及参数、粗体/斜体/下划线、UBB、文本、对齐、间距和自动尺寸。描边/阴影参数需启用对应效果；显式尺寸与自动尺寸冲突时先拒绝。批量几何属性用 `fgui_set_properties`，先设置 Pivot/尺寸、最后写坐标，避免 JSON 顺序引发位移；暂不支持自动 external reload。
 - 外观编辑：Graph 使用 `fgui_get_graph_settings` / `fgui_set_graph_settings`；Image 实例染色、翻转和填充用 `fgui_get_image_display` / `fgui_set_image_display`，填充比例为 Editor 百分数 0..100；颜色滤镜用 `fgui_get_filter_settings` / `fgui_set_filter_settings`，`type=none` 明确清除。仅直属显示对象，支持批量；字段和类型切换规则见[外观编辑](references/visual-settings.md)。
 - 图片缩放与九宫格用 `fgui_get_image_settings` / `fgui_set_image_settings`；这是影响所有引用的包级设置，`save=true` 保存整个所属包并回读，不等同于组件保存。
-- 按钮与父控制器的原生绑定用 `fgui_get_button_binding` / `fgui_set_button_binding`；List 布局及发布清空示例项 `clearOnPublish` 用 `fgui_get_list_settings` / `fgui_set_list_settings`，ScrollPane 分页和控制器用 `fgui_get_scroll_settings` / `fgui_set_scroll_settings`。二维 Loader 布局用 `fgui_get_loader` / `fgui_set_loader`。
+- 按钮与父控制器的原生绑定用 `fgui_get_button_binding` / `fgui_set_button_binding`；List 布局及发布清空示例项 `clearOnPublish` 用 `fgui_get_list_settings` / `fgui_set_list_settings`，ScrollPane 分页和控制器用 `fgui_get_scroll_settings` / `fgui_set_scroll_settings`。Loader/Loader3D 布局用 `fgui_get_loader` / `fgui_set_loader`（Loader3D 不含 `useResize`）。
 - 根容器边距、尺寸限制和点击测试源用 `fgui_get/set_container_settings`；扩展滚动资源、滚动条边距与柔化边缘继续用 `fgui_get/set_scroll_settings`。均为整数有名字段，0 限制值表示未设置；根滚动定位用 object_path="root"，分页控制器只能绑定直属 List 的父文档控制器。资源、模式和清除约定见[容器与滚动](references/container-scroll.md)。
 - 列表项先 `fgui_get_list_item_resources`，再 `fgui_set_list_item_resources(settings)`；设置默认项资源，或用最终有序 `items` 清单新增、删除、重排、替换预置项资源及编辑名称/标题/图标、内部文本/图标和控制器覆盖。`sourceIndex` 引用调用前的原项，未提供属性保留；无索引为新增、遗漏为删除、`items=[]` 清空。支持批量，默认不保存，需要 `0.12.0` 或更高版本；格式和完整替换边界见[列表项编辑](references/list-items.md)。
 - 列表高级/树设置用既有 `fgui_get/set_list_settings`：selectionController、折叠不可见项、点击滚入视野、treeViewEnabled、indent、clickToExpand；`items.level` 使用0起始前序层级，get_list_item_resources 返回只读父子节点。树模式关闭前须显式展平，设计态展开不作为持久化默认值；需要0.18.0，详见[列表与树编辑](references/list-items.md)。
@@ -74,7 +74,7 @@ description: 当通过 MCP、CLI 或源码使用和维护独立 FGUI Agent Bridg
 - 分组高级模式和布局参数用 `fgui_get_group_settings` / `fgui_set_group_settings`；输入框提示用 `fgui_get_input_settings` / `fgui_set_input_settings`；根遮罩引用与反向开关用 `fgui_get_mask_settings` / `fgui_set_mask_settings`。字段和边界见[Editor 设置](references/editor-settings.md)。
 - 分组成员用 `fgui_get_group` / `fgui_set_group`，空 ID 解除分组；布局关系用 `fgui_get_relations` / `fgui_add_relation` / `fgui_remove_relation`。只改当前文档直属对象及同层/父级引用，拒绝循环和继承只读关系；默认不保存，`save=true` 保存整个组件并核对原生 XML。
 - 实例配置先 `fgui_get_component_instance`，再用 `fgui_set_component_instance_controller` 或 `fgui_set_component_instance_property` 设置单个直属实例的控制器、文本/图标覆盖值；不为修改一个实例而打开并改写共享组件定义。控制器须已导出，内部属性须已暴露；字符串含空串，不支持 null 清除。
-- 组件定义用 `fgui_get_component_properties` / `fgui_upsert_component_property` / `fgui_remove_component_property` 管理当前根组件的文本(0)/图标(1)映射，内部路径用点号；控制器导出与备注用 `fgui_set_controller_properties(settings={exported,alias})`。实例与定义的五个写操作均可批量，说明见[组件属性](references/component-properties.md)。
+- 组件定义用 `fgui_get_component_properties` / `fgui_upsert_component_property` / `fgui_remove_component_property` 管理当前根组件的文本(0)/图标(1)映射，内部路径用点号；控制器导出、别名、首页与页面备注用 `fgui_set_controller_properties(settings={exported,alias,pageRemarks})`（`create_controller` / `add_controller_page` 也支持直接传入页面备注）。实例与定义的五个写操作均可批量，说明见[组件属性](references/component-properties.md)。
 - Spine：先 `fgui_get_loader3d` 再 `fgui_set_loader3d`；仅编辑直属 Loader3D 的已有包内资源。导入后的修复用 `fgui_fix_spine_anchor`；绑定/插入时默认修复，包保存边界见下文。
 - 高级 Gear：get/set_gear 支持 look、animation、font_size、display2；百分比 XY 同时提供绝对值与比例，tween 是保留省略字段的补丁。remove_gear 删除整项并解绑，保留当前普通显示值；不假称恢复源默认值。类型矩阵、条件组合及原生预览边界见[Gear 生命周期](references/gear-lifecycle.md)。
 - 状态编辑：先读取 `fgui_get_controllers` / `fgui_get_gears` / `fgui_get_controller_actions`，再编辑页面、Gear 或联动。页面优先用稳定 ID；Gear set 完整替换单个 Gear，Action upsert 省略索引为追加、指定索引为完整替换单条，增删后重读索引。作用于当前根控制器或直属对象；联动可引用直属子组件，不写子组件资源。具体格式见能力参考。

@@ -2,11 +2,11 @@
 
 通过 MCP (Model Context Protocol) 或 CLI，让 AI 编程 Agent（如 Cursor、Claude、Codex、VS Code 等）以结构化指令直接操作 FairyGUI Editor，实现自动拼 UI 界面、动效制作与一键发布。
 
-- **版本**：`0.21.0`
+- **版本**：`0.21.1`
 - **队列协议**：`2.0`
 - **已验证 FairyGUI Editor**：`6.1.4`
 - **通信方式**：本地 JSON 队列 + MCP stdio
-- **MCP 工具数**：123；完整参数与布局枚举见 [当前能力参考](.agents/skills/fgui-agent-bridge/references/current-capabilities.md)
+- **MCP 工具数**：124；完整参数与布局枚举见 [当前能力参考](.agents/skills/fgui-agent-bridge/references/current-capabilities.md)
 
 > **说明**：Bridge 仓库与业务 FairyGUI 工程分开存放。FairyGUI 工程只需安装轻量插件；在宿主 IDE 中可按需安装 Skill 提高 AI 操作准确率。
 
@@ -61,7 +61,9 @@ Windows 连接会核对插件报告的当前工程目录、PID、进程启动时
 
 安装源：[Henry22Chen/fgui-agent-bridge](https://github.com/Henry22Chen/fgui-agent-bridge)。Bridge 放在本机固定工具目录，与业务 FairyGUI 工程分开；同一开发者的多个工作副本可复用一份安装。Codex 推荐将本机启动信息放在用户级配置，将工程相对路径放在项目级配置。
 
-当前发布版本为 `0.21.0`，对应 Git 标签 `v0.21.0`。优先遵循业务项目明确指定的发布标签；未指定时使用本节的发布版本。安装来源必须包含标签，不能以默认分支或开发分支替代固定版本。
+当前发布版本为 `0.21.1`，对应 Git 标签 `v0.21.1`。优先遵循业务项目明确指定的发布标签；未指定时使用本节的发布版本。安装来源必须包含标签，不能以默认分支或开发分支替代固定版本。
+
+`0.21.1` 补齐原生 `loader3d` 创建与布局编辑（`create_object` 支持 `loader3d`、`get/set_loader` 支持 `loader3d` 布局）、控制器页面 `<remark>` 备注完整读写（`get_controllers` / `create_controller` / `add_controller_page` / `set_controller_properties`），以及新增 `fgui_convert_object`（就地转换直属 `image`/`loader`/`component`/`loader3d`，保留稳定 ID、显示层级、外层几何与 Gear/Relation），共 124 个 MCP 工具；协议仍为 `2.0`。
 
 `0.21.0` 扩展十类结构化 Gear，新增 remove_gear，支持 look、animation、font_size、Display2、百分比 XY 和有名缓动补丁，共123工具。删除整项并解绑，保留当前普通显示值，实际显隐由剩余 Gear 决定。详见[Gear 生命周期](.agents/skills/fgui-agent-bridge/references/gear-lifecycle.md)。
 

@@ -631,15 +631,21 @@ def fgui_reorder_controller_actions(controller_name: str, ordered_indices: list[
 
 
 @mcp.tool()
-def fgui_create_controller(name: str, page_names: list[str] | None = None, save: bool = False) -> dict[str, Any]:
-    """创建控制器，可指定初始页面名称；省略时创建空控制器，指定页面时选中第一页。重名拒绝，默认不保存，不支持 Agent undo。"""
-    return _client.call("create_controller", {"name": name, "pages": page_names if page_names is not None else [], "save": save})
+def fgui_create_controller(name: str, page_names: list[str] | None = None, page_remarks: list[str] | None = None, save: bool = False) -> dict[str, Any]:
+    """创建控制器，可指定初始页面名称及按顺序对应的页面备注（page_remarks）；省略时创建空控制器，指定页面时选中第一页。重名拒绝，默认不保存，不支持 Agent undo。"""
+    params: dict[str, Any] = {"name": name, "pages": page_names if page_names is not None else [], "save": save}
+    if page_remarks is not None:
+        params["pageRemarks"] = page_remarks
+    return _client.call("create_controller", params)
 
 
 @mcp.tool()
-def fgui_add_controller_page(controller_name: str, name: str, save: bool = False) -> dict[str, Any]:
-    """在控制器末尾添加页面，保留已有页面 ID；默认不保存，save=true 保存整个组件并回读 XML。"""
-    return _client.call("add_controller_page", {"controllerName": controller_name, "name": name, "save": save})
+def fgui_add_controller_page(controller_name: str, name: str, remark: str | None = None, save: bool = False) -> dict[str, Any]:
+    """在控制器末尾添加页面（可附带页面备注 remark），保留已有页面 ID；默认不保存，save=true 保存整个组件并回读 XML。"""
+    params: dict[str, Any] = {"controllerName": controller_name, "name": name, "save": save}
+    if remark is not None:
+        params["remark"] = remark
+    return _client.call("add_controller_page", params)
 
 
 def _controller_page_target(page_id: str | None, page_name: str | None, page_index: int | None) -> dict[str, Any]:
@@ -715,7 +721,7 @@ def fgui_remove_component_property(child_path: str, property_id: Literal[0, 1], 
 
 @mcp.tool()
 def fgui_set_controller_properties(controller_name: str, settings: dict[str, Any], save: bool = False) -> dict[str, Any]:
-    """设置根控制器 exported/alias/autoRadioGroupDepth/homePageType/homePage。首页类型 default/specific/branch/variable；specific 使用页面 ID，variable 使用变量名，default/branch 清空 homePage；保留当前预览页。默认不保存。"""
+    """设置根控制器 exported/alias/autoRadioGroupDepth/homePageType/homePage/pageRemarks。首页类型 default/specific/branch/variable；specific 使用页面 ID，variable 使用变量名，default/branch 清空 homePage；pageRemarks 为 {pageId: remark} 映射（空串清空备注）；保留当前预览页。默认不保存。"""
     return _controller_call("set_controller_properties", {"controllerName": controller_name, "settings": settings, "save": save})
 
 
@@ -795,6 +801,31 @@ def fgui_replace_object_resource(resource_url: str, object_id: str | None = None
     params: dict[str, Any] = {"target": _target(object_id, object_path, object_name), "resourceURL": resource_url, "expectedType": expected_type, "save": save, "verify": verify, "preserveSize": preserve_size}
     if state: params["state"] = state
     return _client.call("replace_object_resource", params)
+
+
+@mcp.tool()
+def fgui_convert_object(
+    object_id: str | None = None,
+    object_path: str | None = None,
+    object_name: str | None = None,
+    target_resource_url: str | None = None,
+    target_type: str | None = None,
+    preserve_size: bool = True,
+    save: bool = False,
+) -> dict[str, Any]:
+    """就地转换当前文档直属显示对象类型（image/loader/component/loader3d），保留稳定 ID、显示层级、外层几何属性与 Gear/Relation。
+
+    target_resource_url（ui:// component 或 image 资源）与 target_type（loader/loader3d）二选一必填。
+    不静默删除或修改根组件 customProperties；如存在受影响路径将在 affectedCustomProperties 与 warnings 中提示。默认不保存，无完整 Agent 撤销。
+    """
+    if bool(target_resource_url) == bool(target_type):
+        raise ValueError("必须且只能提供 target_resource_url 或 target_type 之一")
+    params: dict[str, Any] = {"target": _target(object_id, object_path, object_name), "preserveSize": preserve_size, "save": save}
+    if target_resource_url:
+        params["targetResourceURL"] = target_resource_url
+    if target_type:
+        params["targetType"] = target_type
+    return _client.call("convert_object", params)
 
 
 @mcp.tool()
@@ -1062,7 +1093,7 @@ def fgui_set_filter_settings(settings: dict[str, Any], object_id: str | None = N
 
 @mcp.tool()
 def fgui_create_object(object_type: str, name: str | None = None, x: float = 0, y: float = 0, width: float = 100, height: float = 30, insert_index: int | None = None, group_member_ids: list[str] | None = None, save: bool = False) -> dict[str, Any]:
-    """在当前文档创建 text/richtext/inputtext/loader/list/group/graph。分组边界由成员决定，save=true 的 group 必须提供 group_member_ids；默认不保存，无完整 Agent 结构撤销。"""
+    """在当前文档创建 text/richtext/inputtext/loader/loader3d/list/group/graph。分组边界由成员决定，save=true 的 group 必须提供 group_member_ids；默认不保存，无完整 Agent 结构撤销。"""
     params: dict[str, Any] = {"objectType": object_type, "x": x, "y": y, "width": width, "height": height, "save": save}
     if name is not None: params["name"] = name
     if insert_index is not None: params["insertIndex"] = insert_index
@@ -1223,13 +1254,13 @@ def fgui_remove_relation(relation_type: str, relation_target_id: str = "parent",
 
 @mcp.tool()
 def fgui_get_loader(object_id: str | None = None, object_path: str | None = None, object_name: str | None = None) -> dict[str, Any]:
-    """读取二维 Loader 的 fill、对齐、自动尺寸和缩小约束。"""
+    """读取 Loader 或 Loader3D 的 fill、对齐、自动尺寸和缩小约束（Loader3D 不含 useResize）。"""
     return _editing_call("get_loader", object_id, object_path, object_name)
 
 
 @mcp.tool()
 def fgui_set_loader(settings: dict[str, Any], object_id: str | None = None, object_path: str | None = None, object_name: str | None = None, save: bool = False) -> dict[str, Any]:
-    """设置二维 Loader 的 fill、align/vAlign、autoSize、shrinkOnly、useResize；不修改资源引用，默认不保存。"""
+    """设置 Loader 或 Loader3D 的 fill、align/vAlign、autoSize、shrinkOnly（二维 Loader 另支持 useResize）；不修改资源引用，默认不保存。"""
     return _editing_call("set_loader", object_id, object_path, object_name, settings=settings, save=save)
 
 

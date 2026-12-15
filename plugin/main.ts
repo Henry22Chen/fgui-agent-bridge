@@ -11,7 +11,7 @@ const App = FairyEditor.App;
 const previousRunInBackground = UnityEngine.Application.runInBackground;
 UnityEngine.Application.runInBackground = true;
 
-const BRIDGE_VERSION = "0.21.0";
+const BRIDGE_VERSION = "0.21.1";
 const PROTOCOL_VERSION = "2.0";
 const POLL_INTERVAL_FRAMES = 6;
 const STATUS_MIN_INTERVAL_MS = 1000;
@@ -389,7 +389,7 @@ function gearTarget(doc: any, target: any): any {
 /** 以排序后的 XML 属性比对语义，忽略宿主序列化时的属性/节点顺序。 */
 function gearXmlData(node: any): any {
     const attrs: any = {}, entries: any[] = [], iterator = node.attributes.GetEnumerator();
-    try { while (iterator.MoveNext()) entries.push([String(iterator.Current.Key), String(iterator.Current.Value)]); }
+    try { while (iterator.MoveNext()) entries.push([String(iterator.Current.Key), iterator.Current.Value == null ? "" : String(iterator.Current.Value)]); }
     finally { iterator.Dispose(); }
     entries.sort((a, b) => a[0].localeCompare(b[0])).forEach(pair => attrs[pair[0]] = pair[1]);
     const children: any[] = [];
@@ -686,12 +686,18 @@ function controllerSnapshot(c: any): any {
     const pages: any[] = [], list = c.GetPages();
     for (let i = 0; i < list.Count; i++) {
         const page = list.get_Item(i);
-        pages.push({ id: String(page.id), name: String(page.name), index: i });
+        pages.push({ id: String(page.id), name: String(page.name), index: i, remark: String(page.remark || "") });
     }
     const index = c.selectedIndex;
     return { name: String(c.name), pages, selectedIndex: index,
         selectedPageId: pages[index] ? pages[index].id : null, selectedPage: pages[index] ? pages[index].name : null,
         homePageType: c.homePageType || "", homePage: c.homePage || "", exported: Boolean(c.exported), alias: String(c.alias || ""), autoRadioGroupDepth: Boolean(c.autoRadioGroupDepth) };
+}
+
+function requirePageRemark(value: any): string {
+    if (typeof value !== "string" || /[\x00-\x1f]/.test(value))
+        verificationError("invalid_argument", "页面备注必须是字符串且不能包含控制字符", {});
+    return value;
 }
 
 function requireControllerName(value: any): string {
@@ -745,15 +751,18 @@ function finishControllerWrite(doc: any, c: any, before: any, params: any, chang
                 if (String(matches[0].GetAttribute(key) || "") !== String(expected.GetAttribute(key) || ""))
                     throw new Error(`组件 XML 的 ${key} 与 Editor 不一致`);
             }
-            const actionData = (node: any) => {
+            const childElements = (node: any, tag: string) => {
                 const data: any[] = [];
                 for (let i = 0; i < node.elements.Count; i++) {
                     const child = node.elements.get_Item(i);
-                    if (String(child.name) === "action") data.push(gearXmlData(child));
+                    if (String(child.name) === tag) data.push(gearXmlData(child));
                 }
                 return data;
             };
-            if (!valuesEqual(actionData(matches[0]), actionData(expected))) throw new Error("组件 XML 的控制器联动与 Editor 不一致");
+            if (!valuesEqual(childElements(matches[0], "action"), childElements(expected, "action"))) throw new Error("组件 XML 的控制器联动与 Editor 不一致");
+            const sortRemarks = (items: any[]) => items.slice().sort((a, b) => String((a.attrs && a.attrs.page) || "").localeCompare(String((b.attrs && b.attrs.page) || "")));
+            if (!valuesEqual(sortRemarks(childElements(matches[0], "remark")), sortRemarks(childElements(expected, "remark"))))
+                throw new Error("组件 XML 的控制器页面备注与 Editor 不一致");
             persisted = true;
         } catch (error) {
             verificationError("persistence_failed", String(error), { before, after, saved, persisted: false,
@@ -767,7 +776,7 @@ function finishControllerWrite(doc: any, c: any, before: any, params: any, chang
 function editController(action: string, params: any): any {
     const doc = getActiveDocument();
     if (params.save !== undefined && typeof params.save !== "boolean") verificationError("invalid_argument", "save 必须是布尔值", {});
-    let c: any, page: any, name: string, initialPages: string[];
+    let c: any, page: any, name: string, initialPages: string[], initialRemarks: string[] = [], pageRemark: string | undefined;
     if (action === "create_controller") {
         name = requireControllerName(params.name);
         if (controllerList(doc).some(value => value.name === name)) verificationError("controller_exists", "控制器名称已存在", { name });
@@ -775,10 +784,16 @@ function editController(action: string, params: any): any {
         if (!Array.isArray(initialPages)) verificationError("invalid_argument", "pages 必须是页面名称数组", {});
         initialPages.forEach(requireControllerName);
         if (new Set(initialPages).size !== initialPages.length) verificationError("duplicate_page", "页面名称不能重复", {});
+        if (params.pageRemarks !== undefined) {
+            if (!Array.isArray(params.pageRemarks) || params.pageRemarks.length > initialPages.length)
+                verificationError("invalid_argument", "pageRemarks 必须是长度不超过 pages 的字符串数组", {});
+            initialRemarks = params.pageRemarks.map(requirePageRemark);
+        }
     } else {
         c = resolveController(doc, params.controllerName);
         if (action === "add_controller_page" || action === "rename_controller_page") {
             name = requireControllerName(params.name);
+            if (action === "add_controller_page" && params.remark !== undefined) pageRemark = requirePageRemark(params.remark);
             if (action === "rename_controller_page") page = resolveControllerPage(c, params);
             if (controllerSnapshot(c).pages.some(p => p.name === name && (!page || p.id !== page.id)))
                 verificationError("duplicate_page", "页面名称已存在", { name });
@@ -794,11 +809,15 @@ function editController(action: string, params: any): any {
             if (action === "create_controller") {
                 c = new (FairyEditor as any).FController();
                 c.name = name;
-                initialPages.forEach(value => c.AddPage(value));
+                initialPages.forEach((value, idx) => {
+                    const added = c.AddPage(value);
+                    if (initialRemarks[idx]) added.remark = initialRemarks[idx];
+                });
                 doc.content.AddController(c);
                 if (initialPages.length) c.selectedIndex = 0;
             } else if (action === "add_controller_page") {
-                c.AddPage(name);
+                const added = c.AddPage(name);
+                if (pageRemark !== undefined) added.remark = pageRemark;
                 // 原生 AddPage 不选择首个页面；为新建空控制器补上可见的初始状态。
                 if (!before.pages.length) c.selectedIndex = 0;
             }
@@ -806,10 +825,14 @@ function editController(action: string, params: any): any {
             else c.selectedIndex = page.index; // 原生 setter 应用 Gear/联动；不使用静默 SetSelectedIndex。
             const after = controllerSnapshot(c);
             if (action === "create_controller") {
+                const expectedRemarks = initialPages.map((_, idx) => initialRemarks[idx] || "");
                 if (controllerList(doc).indexOf(c) < 0 || !valuesEqual(after.pages.map(p => p.name), initialPages)
+                    || !valuesEqual(after.pages.map(p => p.remark), expectedRemarks)
                     || (initialPages.length && after.selectedIndex !== 0)) throw new Error("Editor 未接受新控制器或初始页面");
             } else if (action === "add_controller_page") {
+                const expectedRemark = pageRemark === undefined ? "" : pageRemark;
                 if (after.pages.length !== before.pages.length + 1 || after.pages[after.pages.length - 1].name !== name
+                    || after.pages[after.pages.length - 1].remark !== expectedRemark
                     || !valuesEqual(after.pages.slice(0, -1), before.pages)
                     || (before.pages.length ? after.selectedPageId !== before.selectedPageId : after.selectedIndex !== 0)) throw new Error("Editor 未按追加语义添加页面");
             } else if (action === "rename_controller_page") {
@@ -1182,18 +1205,47 @@ function editControllerLifecycle(action: string, params: any): any {
 
 function setControllerProperties(params: any): any {
     const doc = getActiveDocument(), c = resolveController(doc, params.controllerName);
-    const patch = checkedSettings(params.settings, { exported: "boolean", alias: "string", autoRadioGroupDepth: "boolean", homePageType: "string", homePage: "string" }), before = controllerSnapshot(c);
+    const rawSettings = params.settings;
+    if (!rawSettings || typeof rawSettings !== "object" || Array.isArray(rawSettings))
+        verificationError("invalid_argument", "settings 必须为非空对象", {});
+    const allowedKeys = ["exported", "alias", "autoRadioGroupDepth", "homePageType", "homePage", "pageRemarks"];
+    assertKnownKeys(rawSettings, allowedKeys, "settings");
+    if (!Object.keys(rawSettings).length) verificationError("invalid_argument", "settings 不能为空", {});
+    const scalarInput: any = {};
+    for (const key of ["exported", "alias", "autoRadioGroupDepth", "homePageType", "homePage"]) {
+        if (rawSettings[key] !== undefined) scalarInput[key] = rawSettings[key];
+    }
+    const patch = Object.keys(scalarInput).length
+        ? checkedSettings(scalarInput, { exported: "boolean", alias: "string", autoRadioGroupDepth: "boolean", homePageType: "string", homePage: "string" })
+        : {};
+    const remarkUpdates: Array<{ page: any; value: string }> = [];
+    if (rawSettings.pageRemarks !== undefined) {
+        const remarks = rawSettings.pageRemarks;
+        if (!remarks || typeof remarks !== "object" || Array.isArray(remarks) || !Object.keys(remarks).length)
+            verificationError("invalid_argument", "pageRemarks 必须为非空 pageId 到备注字符串的映射对象", {});
+        for (const pageId of Object.keys(remarks)) {
+            const targetPage = resolveControllerPage(c, { pageId });
+            remarkUpdates.push({ page: targetPage, value: requirePageRemark(remarks[pageId]) });
+        }
+    }
+    const before = controllerSnapshot(c);
     const desired = { ...before, ...patch };
     if (!["default", "specific", "branch", "variable"].includes(desired.homePageType)) verificationError("invalid_home_page", "homePageType 仅支持 default/specific/branch/variable", {});
     if (desired.homePageType === "specific") resolveControllerPage(c, { pageId: desired.homePage });
     else if (desired.homePageType === "variable") requireControllerName(desired.homePage);
     else if (patch.homePage && patch.homePage !== "") verificationError("invalid_home_page", "default/branch 首页不接受 homePage", {});
     if (["default", "branch"].includes(desired.homePageType) && (patch.homePageType !== undefined || patch.homePage !== undefined)) patch.homePage = "";
-    const changed = Object.keys(patch).some(k => before[k] !== patch[k]);
+    const changed = Object.keys(patch).some(k => before[k] !== patch[k])
+        || remarkUpdates.some(entry => entry.page.remark !== entry.value);
     return editComponentMetadata(doc, doc.content, params, () => controllerSnapshot(c), changed, () => {
         for (const key of Object.keys(patch)) c[key] = patch[key];
+        for (const entry of remarkUpdates) c.GetPages().get_Item(entry.page.index).remark = entry.value;
         const after = controllerSnapshot(c);
         if (Object.keys(patch).some(k => after[k] !== patch[k])) throw new Error("Editor 未接受控制器导出设置");
+        for (const entry of remarkUpdates) {
+            const actual = after.pages.find(p => p.id === entry.page.id);
+            if (!actual || actual.remark !== entry.value) throw new Error(`Editor 未接受控制器页面备注：${entry.page.id}`);
+        }
     });
 }
 
@@ -1604,7 +1656,8 @@ function writeStatus(): void {
             "get_button_settings", "set_button_settings", "get_button_state_resources", "set_button_state_resources",
             "get_progress_settings", "set_progress_settings", "get_slider_settings", "set_slider_settings", "get_combo_settings", "set_combo_settings",
             "get_graph_settings", "set_graph_settings", "get_image_display", "set_image_display", "get_filter_settings", "set_filter_settings",
-            "get_relations", "add_relation", "remove_relation", "get_loader", "set_loader"
+            "get_relations", "add_relation", "remove_relation", "get_loader", "set_loader",
+            "create_loader3d", "loader3d_layout", "controller_page_remarks", "convert_object"
         ]
     };
     // 每个实例独立写入心跳和队列；旧窗口不能覆盖目标实例的身份或抢走指令。
@@ -4217,7 +4270,7 @@ function setProperties(params: any): any {
 
 function createObject(params: any): any {
     const doc = getActiveDocument(), type = String(params.objectType || "").toLowerCase();
-    if (["text", "richtext", "inputtext", "loader", "list", "group", "graph"].indexOf(type) < 0) throw new Error("不支持此原生节点类型");
+    if (["text", "richtext", "inputtext", "loader", "loader3d", "list", "group", "graph"].indexOf(type) < 0) throw new Error("不支持此原生节点类型");
     const name = params.name === undefined ? "" : String(params.name).trim();
     if (name && /[\/\x00-\x1f]/.test(name)) throw new Error("节点名称不能包含路径分隔符或控制字符");
     for (let i = 0; name && i < doc.content.numChildren; i++) if (doc.content.GetChildAt(i).name === name) throw new Error("同层节点名称已存在");
@@ -4236,8 +4289,9 @@ function createObject(params: any): any {
     invalidateUntrackedHistory(doc);
     let obj: any;
     try {
-        // 使用 Document 原生插入入口，统一生成对象 ID、文档元素和编辑器层级。
-        obj = doc.InsertObject(type, new UnityEngine.Vector2(x, y), index);
+        // 使用 Document 原生插入入口，统一生成对象 ID、文档元素和编辑器层级；FLoader3D 的原生类型常量为 "loader3D"。
+        const nativeType = type === "loader3d" ? (FairyEditor.FObjectType && FairyEditor.FObjectType.Loader3D ? FairyEditor.FObjectType.Loader3D : "loader3D") : type;
+        obj = doc.InsertObject(nativeType, new UnityEngine.Vector2(x, y), index);
         if (!obj || String(obj.objectType).toLowerCase() !== type) throw new Error("Editor 未创建目标节点类型");
         if (name) obj.name = name;
         if (obj.autoSize !== undefined) obj.autoSize = type.indexOf("text") >= 0 ? "none" : false;
@@ -4869,6 +4923,8 @@ const GROUP_SETTING_SPEC: any = { advanced: "boolean", layout: ["none", "hz", "v
 const INPUT_SETTING_SPEC: any = { promptText: "string", maxLength: "int", restrict: "string", password: "boolean", keyboardType: "int" };
 const LOADER_SETTING_SPEC: any = { fill: ["none", "scale", "scaleMatchHeight", "scaleMatchWidth", "scaleFree", "scaleNoBorder"], align: ["left", "center", "right"],
     vAlign: ["top", "middle", "bottom"], autoSize: "boolean", shrinkOnly: "boolean", useResize: "boolean" };
+const LOADER3D_SETTING_SPEC: any = { fill: ["none", "scale", "scaleMatchHeight", "scaleMatchWidth", "scaleFree", "scaleNoBorder"], align: ["left", "center", "right"],
+    vAlign: ["top", "middle", "bottom"], autoSize: "boolean", shrinkOnly: "boolean" };
 
 const LIST_ITEM_TEXT_FIELDS = ["name", "title", "icon", "selectedTitle", "selectedIcon"];
 
@@ -5087,6 +5143,93 @@ function replaceComponentResource(doc: any, source: any, params: any, url: strin
         if (after.resourceURL !== url || !valuesEqual(before.bindings, after.bindings) || Object.keys(preserved).some(k => !valuesEqual(preserved[k], after.outer[k])))
             throw new Error("Editor 替换未保留对象标识或外层属性；请检查 before/after，失败不自动回滚");
     });
+}
+
+/**
+ * 原生就地转换直属显示对象类型（如 loader/image -> component 实例或原生 loader/loader3d），
+ * 保留稳定 ID、显示层级、外层几何/外观属性及 Gear/Relation；不静默修改根组件自定义属性定义。
+ */
+function convertObject(params: any): any {
+    const doc = getActiveDocument();
+    const source = editingTarget(params, ["image", "loader", "component", "loader3d"]);
+    if (params.preserveSize !== undefined && typeof params.preserveSize !== "boolean")
+        verificationError("invalid_argument", "preserveSize 必须是布尔值", { stage: "input" });
+    const hasResource = params.targetResourceURL !== undefined && params.targetResourceURL !== null && params.targetResourceURL !== "";
+    const hasType = params.targetType !== undefined && params.targetType !== null && params.targetType !== "";
+    if (hasResource === hasType)
+        verificationError("invalid_argument", "必须且只能提供 targetResourceURL 或 targetType 之一", { stage: "input" });
+
+    let replaceArg = "", expectedObjectType = "", canonicalUrl = "";
+    if (hasResource) {
+        const url = String(params.targetResourceURL).trim();
+        if (url.indexOf("ui://") !== 0) verificationError("invalid_argument", "targetResourceURL 必须是 ui:// URL", { stage: "input" });
+        const resource = resolveItem({ url });
+        if (resource.type !== FairyEditor.FPackageItemType.COMPONENT && resource.type !== FairyEditor.FPackageItemType.IMAGE)
+            verificationError("invalid_argument", "targetResourceURL 仅支持 component 或 image 资源", { stage: "input", resourceURL: url });
+        canonicalUrl = String(resource.GetURL());
+        expectedObjectType = resource.type === FairyEditor.FPackageItemType.COMPONENT ? "component" : "image";
+        if (expectedObjectType === "component" && canonicalUrl === String(doc.content.resourceURL))
+            verificationError("invalid_argument", "不能将对象转换为当前组件自身", { stage: "input", resourceURL: canonicalUrl });
+        replaceArg = canonicalUrl;
+    } else {
+        const normalized = String(params.targetType).trim().toLowerCase();
+        if (normalized !== "loader" && normalized !== "loader3d")
+            verificationError("invalid_argument", "targetType 仅支持 loader 或 loader3d", { stage: "input" });
+        expectedObjectType = normalized;
+        replaceArg = normalized === "loader3d"
+            ? (FairyEditor.FObjectType && FairyEditor.FObjectType.Loader3D ? FairyEditor.FObjectType.Loader3D : "loader3D")
+            : "loader";
+    }
+
+    let obj = source;
+    const geometryKeys = ["id", "name", "x", "y", "width", "height", "pivotX", "pivotY", "anchor", "scaleX", "scaleY", "rotation", "alpha", "visible", "touchable", "grayed", "groupId"];
+    const childIndexOf = (target: any): number => {
+        for (let i = 0; i < doc.content.numChildren; i++) if (doc.content.GetChildAt(i) === target) return i;
+        return -1;
+    };
+    const snapshot = () => {
+        const objType = String(obj.objectType || "").toLowerCase();
+        const outer: any = {};
+        geometryKeys.forEach(k => { if (obj[k] !== undefined) outer[k] = safeValue(obj[k]); });
+        const bindings = gearXmlData(obj.Write()).children.filter(node => node.name === "relation" || node.name.startsWith("gear"));
+        const resUrl = objType === "loader" || objType === "loader3d" ? String(obj.url || "") : String(obj.resourceURL || "");
+        return { objectType: objType, resourceURL: resUrl, childIndex: childIndexOf(obj), outer, bindings };
+    };
+    const before = snapshot();
+    const changed = before.objectType !== expectedObjectType || (canonicalUrl !== "" && before.resourceURL !== canonicalUrl);
+    const affectedCustomProperties: any[] = [];
+    if (changed && before.objectType !== expectedObjectType && doc.content && doc.content.customProperties) {
+        const list = componentPropertyList(doc.content);
+        const sourceName = String(source.name || "");
+        for (const prop of list) {
+            const targetPath = String(prop.target || "");
+            if (targetPath === sourceName || targetPath.indexOf(sourceName + ".") === 0)
+                affectedCustomProperties.push({ childPath: targetPath, propertyId: Number(prop.propertyId), label: String(prop.label || "") });
+        }
+    }
+
+    const result = editComponentMetadata(doc, { id: source.id, name: source.name, objectType: source.objectType }, params, snapshot, changed, () => {
+        doc.SetSelection(obj);
+        doc.ReplaceSelection(replaceArg);
+        // 原生 ReplaceSelection 会重建实例，必须通过稳定 ID 重新定位。
+        obj = resolveObject(doc, { id: before.outer.id });
+        if (params.preserveSize !== false) {
+            if (typeof obj.SetSize === "function") obj.SetSize(before.outer.width, before.outer.height, true);
+            else { obj.width = before.outer.width; obj.height = before.outer.height; }
+        }
+        const after = snapshot(), preserved = { ...before.outer };
+        if (params.preserveSize === false) { delete preserved.width; delete preserved.height; }
+        // FImage 原生 touchable 恒为 false，跨 image 转换时 touchable 随目标原生类型语义变更。
+        if (before.objectType === "image" || expectedObjectType === "image") delete preserved.touchable;
+        if (after.objectType !== expectedObjectType || (canonicalUrl && after.resourceURL !== canonicalUrl)
+            || after.childIndex !== before.childIndex || !valuesEqual(before.bindings, after.bindings)
+            || Object.keys(preserved).some(k => !valuesEqual(preserved[k], after.outer[k])))
+            throw new Error("Editor 转换未保留对象标识、层级或外层属性；请检查 before/after，失败不自动回滚");
+    });
+    const warnings = affectedCustomProperties.length
+        ? ["当前根组件存在引用该对象路径的自定义属性映射，转换类型后请确认是否需要调用 remove_component_property 或重新映射"]
+        : [];
+    return { ...result, affectedCustomProperties, warnings };
 }
 
 function setSimpleSettings(params: any, type: string, spec: any): any {
@@ -5557,7 +5700,7 @@ const BATCH_FIELDS: { [action: string]: string[] } = {
     remove_controller_page: ["controllerName", "pageId", "referencePolicy", "replacementPageId"],
     reorder_controller_pages: ["controllerName", "orderedPageIds"],
     reorder_controller_actions: ["controllerName", "orderedIndices"],
-    add_controller_page: ["controllerName", "name"],
+    add_controller_page: ["controllerName", "name", "remark"],
     rename_controller_page: ["controllerName", "pageId", "pageName", "pageIndex", "name"],
     upsert_controller_action: ["controllerName", "action", "actionIndex"],
     remove_controller_action: ["controllerName", "actionIndex"],
@@ -5573,11 +5716,12 @@ const BATCH_FIELDS: { [action: string]: string[] } = {
     set_group_settings: ["target", "settings"], set_input_settings: ["target", "settings"], set_mask_settings: ["settings"],
     set_graph_settings: ["target", "settings"], set_image_display: ["target", "settings"], set_filter_settings: ["target", "settings"],
     replace_object_resource: ["target", "resourceURL", "expectedType", "preserveSize"],
+    convert_object: ["target", "targetResourceURL", "targetType", "preserveSize"],
     set_scroll_settings: ["target", "settings"], set_loader: ["target", "settings"], set_group: ["target", "groupId"],
     add_relation: ["target", "relationTargetId", "relationType", "usePercent"], remove_relation: ["target", "relationTargetId", "relationType"],
     set_gear: ["target", "gearType", "controllerName", "defaultValue", "pageValues", "visiblePageIds", "positionsInPercent", "tween", "condition"],
     remove_gear: ["target", "gearType"],
-    create_controller: ["name", "pages"], set_controller_page: ["controllerName", "pageId", "pageName", "pageIndex"],
+    create_controller: ["name", "pages", "pageRemarks"], set_controller_page: ["controllerName", "pageId", "pageName", "pageIndex"],
     set_component_instance_controller: ["target", "controllerName", "pageId", "pageName", "pageIndex"],
     set_component_instance_property: ["target", "childPath", "propertyId", "value"],
     upsert_component_property: ["childPath", "propertyId", "label"], remove_component_property: ["childPath", "propertyId"],
@@ -5670,7 +5814,7 @@ function validateBatch(params: any, doc: any): void {
         }
         if (op.action === "set_properties" && (!value.properties || typeof value.properties !== "object" || Array.isArray(value.properties)
             || Object.keys(value.properties).some(key => !Object.prototype.hasOwnProperty.call(writableProperties, key) && key !== "autoSize"))) throw new Error("properties 包含未知字段");
-        if (op.action === "create_object" && ["text", "richtext", "inputtext", "loader", "list", "group", "graph"].indexOf(value.objectType) < 0) throw new Error("不支持此原生节点类型");
+        if (op.action === "create_object" && ["text", "richtext", "inputtext", "loader", "loader3d", "list", "group", "graph"].indexOf(String(value.objectType || "").toLowerCase()) < 0) throw new Error("不支持此原生节点类型");
         if (op.action === "insert_object") {
             const item = resolveItem(value);
             if ([FairyEditor.FPackageItemType.IMAGE, FairyEditor.FPackageItemType.COMPONENT].indexOf(item.type) < 0) throw new Error("批量插入仅允许 Image/Component；复杂资源使用专用入口");
@@ -5873,7 +6017,7 @@ function handleCommand(request: AgentRequest): any {
         get_button_settings: true, set_button_settings: true, get_button_state_resources: true, set_button_state_resources: true,
         get_progress_settings: true, set_progress_settings: true, get_slider_settings: true, set_slider_settings: true, get_combo_settings: true, set_combo_settings: true,
         get_graph_settings: true, set_graph_settings: true, get_image_display: true, set_image_display: true, get_filter_settings: true, set_filter_settings: true,
-        set_text_style: true, replace_object_resource: true,
+        set_text_style: true, replace_object_resource: true, convert_object: true,
         set_gear: true, remove_gear: true,
         upsert_controller_action: true, remove_controller_action: true, get_controller_references: true, rename_controller: true, remove_controller: true, remove_controller_page: true, reorder_controller_pages: true, reorder_controller_actions: true,
         create_controller: true, add_controller_page: true, rename_controller_page: true, set_controller_page: true,
@@ -5963,8 +6107,9 @@ function handleCommand(request: AgentRequest): any {
         case "get_relations": { const obj = editingTarget(params); return { target: targetSummary(obj, params.target), relations: relationsSnapshot(obj), relationTypes: RELATION_NAMES }; }
         case "add_relation": return editRelation(params, false);
         case "remove_relation": return editRelation(params, true);
-        case "get_loader": { const obj = editingTarget(params, ["loader"]); return { target: targetSummary(obj, params.target), settings: readSimpleSettings(obj, LOADER_SETTING_SPEC) }; }
-        case "set_loader": return setSimpleSettings(params, "loader", LOADER_SETTING_SPEC);
+        case "get_loader": { const obj = editingTarget(params, ["loader", "loader3d"]); const spec = String(obj.objectType).toLowerCase() === "loader3d" ? LOADER3D_SETTING_SPEC : LOADER_SETTING_SPEC; return { target: targetSummary(obj, params.target), settings: readSimpleSettings(obj, spec) }; }
+        case "set_loader": { const obj = editingTarget(params, ["loader", "loader3d"]); const is3d = String(obj.objectType).toLowerCase() === "loader3d"; return setSimpleSettings(params, is3d ? "loader3d" : "loader", is3d ? LOADER3D_SETTING_SPEC : LOADER_SETTING_SPEC); }
+        case "convert_object": assertKnownKeys(params, ["target", "targetResourceURL", "targetType", "preserveSize", "save"], "params"); return convertObject(params);
         case "get_gears": return getGears(params);
         case "get_controller_actions": return getControllerActions(params);
         case "upsert_controller_action": case "remove_controller_action": return editControllerAction(action, params);

@@ -243,12 +243,15 @@ def build_parser() -> argparse.ArgumentParser:
     controller_create = subparsers.add_parser("create-controller", help="创建控制器，默认不保存")
     controller_create.add_argument("name")
     controller_create.add_argument("--pages", nargs="*", default=[], help="初始页面名称，省略创建空控制器")
+    controller_create.add_argument("--page-remark", action="append", dest="page_remarks", help="按顺序对应初始页面的备注，可重复传入")
     controller_create.add_argument("--save", action="store_true")
     for command in ("add-controller-page", "rename-controller-page", "set-controller-page"):
         controller_parser = subparsers.add_parser(command, help="编辑控制器页面，默认不保存")
         controller_parser.add_argument("controller_name")
         if command != "set-controller-page":
             controller_parser.add_argument("name", help="新页面名称")
+        if command == "add-controller-page":
+            controller_parser.add_argument("--remark", help="新页面备注")
         if command != "add-controller-page":
             selector = controller_parser.add_mutually_exclusive_group(required=True)
             selector.add_argument("--page-id")
@@ -275,6 +278,14 @@ def build_parser() -> argparse.ArgumentParser:
     resource_parser.add_argument("--state")
     resource_parser.add_argument("--save", action="store_true")
     resource_parser.add_argument("--no-verify", action="store_true")
+
+    convert_parser = subparsers.add_parser("convert-object", help="就地转换直属显示对象类型，保留 ID、层级与外层属性")
+    _add_target_arguments(convert_parser)
+    convert_target = convert_parser.add_mutually_exclusive_group(required=True)
+    convert_target.add_argument("--target-resource-url", help="转为 ui:// component 或 image 资源实例")
+    convert_target.add_argument("--target-type", choices=("loader", "loader3d"), help="转为原生 loader 或 loader3d")
+    convert_parser.add_argument("--no-preserve-size", action="store_true", help="不额外恢复尺寸，遵循 Editor 原生转换行为")
+    convert_parser.add_argument("--save", action="store_true")
 
     text_get_parser = subparsers.add_parser("get-text-style", help="读取文本样式")
     _add_target_arguments(text_get_parser)
@@ -353,7 +364,7 @@ def build_parser() -> argparse.ArgumentParser:
             p.add_argument("settings", help="JSON 设置对象")
             p.add_argument("--save", action="store_true")
     native = subparsers.add_parser("create-object", help="在当前组件创建原生节点，默认不保存")
-    native.add_argument("object_type", choices=["text", "richtext", "inputtext", "loader", "list", "group", "graph"])
+    native.add_argument("object_type", choices=["text", "richtext", "inputtext", "loader", "loader3d", "list", "group", "graph"])
     native.add_argument("--name")
     for flag, default in (("x", 0), ("y", 0), ("width", 100), ("height", 30)):
         native.add_argument("--" + flag, type=float, default=default)
@@ -414,7 +425,7 @@ def build_parser() -> argparse.ArgumentParser:
         if command == "upsert-component-property":
             p.add_argument("--label")
         if command == "set-controller-properties":
-            p.add_argument("settings", help='JSON 对象，例如 {"exported":true,"alias":"状态"}')
+            p.add_argument("settings", help='JSON 对象，例如 {"exported":true,"alias":"状态","pageRemarks":{"0":"默认"}}')
         if not command.startswith("get-"):
             p.add_argument("--save", action="store_true")
 
@@ -747,11 +758,15 @@ def main() -> int:
         elif args.command == "create-controller":
             action = "create_controller"
             params = {"name": args.name, "pages": args.pages, "save": args.save}
+            if args.page_remarks is not None:
+                params["pageRemarks"] = args.page_remarks
         elif args.command in ("add-controller-page", "rename-controller-page", "set-controller-page"):
             action = args.command.replace("-", "_")
             params = {"controllerName": args.controller_name, "save": args.save}
             if args.command != "set-controller-page":
                 params["name"] = args.name
+            if args.command == "add-controller-page" and args.remark is not None:
+                params["remark"] = args.remark
             for key, value in (("pageId", getattr(args, "page_id", None)), ("pageName", getattr(args, "page_name", None)), ("pageIndex", getattr(args, "page_index", None))):
                 if value is not None:
                     params[key] = value
@@ -765,6 +780,13 @@ def main() -> int:
             action = "replace_object_resource"
             params = {"target": target_from_args(args), "resourceURL": args.resource_url, "expectedType": args.expected_type, "verify": not args.no_verify, "save": args.save, "preserveSize": not args.no_preserve_size}
             if args.state: params["state"] = args.state
+        elif args.command == "convert-object":
+            action = "convert_object"
+            params = {"target": target_from_args(args), "preserveSize": not args.no_preserve_size, "save": args.save}
+            if args.target_resource_url:
+                params["targetResourceURL"] = args.target_resource_url
+            if args.target_type:
+                params["targetType"] = args.target_type
         elif args.command == "get-text-style":
             action = "get_text_style"
             params = {"target": target_from_args(args)}
