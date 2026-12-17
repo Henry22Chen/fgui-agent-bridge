@@ -62,6 +62,16 @@ declare namespace CS {
             [key: string]: any;
         }
 
+        class CopyHandler {
+            constructor();
+            [key: string]: any;
+        }
+
+        class DependencyQuery {
+            constructor();
+            [key: string]: any;
+        }
+
         namespace PluginManager {
             type PluginInfo = any;
         }

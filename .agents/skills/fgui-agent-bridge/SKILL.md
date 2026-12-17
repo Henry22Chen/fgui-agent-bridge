@@ -57,6 +57,7 @@ description: 当通过 MCP、CLI 或源码使用和维护独立 FGUI Agent Bridg
 - 原生 Text/RichText/InputText/Loader/Loader3D/List/Group/Graph 使用 `fgui_create_object`，创建到当前文档根下。保存分组必须传 `group_member_ids`，分组边界由成员决定；默认不保存，无完整结构撤销。
 - 已配置对象使用 `fgui_duplicate_objects` 复制根下直属对象；组自动展开成员，内部 Relation/groupId 重映射，外部引用默认拒绝、显式 preserve 保留。用 `refs={源ID:别名}` 声明多个批量结果，不能冒用单一 create ref。先 `fgui_get_child_order` 读取全序，再 `fgui_reorder_objects` 提交覆盖全部对象的 ID 清单；详见[对象结构编辑](references/object-structure.md)。
 - 图片、字体与声音导入使用绝对本地路径（`fgui_import_image` / `fgui_import_font` / `fgui_import_sound`）；`replace` 是磁盘覆盖，不能由文档放弃回滚。
+- 包内资源移动使用 `fgui_move_resource`，支持同包目录整理（保留 `itemId` 与 `ui://` URL，不支持 `replace`）及跨包迁移（可按 `dependency_mode` 携带同包依赖并同步更新工程引用）；默认 `save=true` 立即保存涉及包的 `package.xml` 并回读校验，存在未保存打开文档时默认拒绝，不支持 Agent undo。
 - 动画编辑先用 `fgui_list_transitions` / `fgui_get_transition` 读取，再用 `fgui_upsert_transition` 进行整段声明式更新，或用关键帧原子工具局部修改；时间单位是 frame。全部原生 Transition 轨道均使用类型化 JSON。
 - MovieClip 用 `fgui_create_movieclip` 的有序绝对图片路径创建，或通过 `fgui_update_movieclip` 更新帧与播放参数；帧由 FairyGUI 嵌入 `.jta`，不会自动生成逐帧图片 `ui://` 资源。已有 MovieClip 更新/替换可 Agent undo/redo，全新创建和删除不可逆。
 - 用 `fgui_preview_animation` 播放、暂停、停止、跳帧或查询 Transition/MovieClip 预览状态。预览不保存，不能把预览状态描述为资源默认属性。

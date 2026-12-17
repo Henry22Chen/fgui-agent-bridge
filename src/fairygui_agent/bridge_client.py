@@ -86,6 +86,7 @@ LIST_ADVANCED_FIELDS = frozenset({"selectionController", "foldInvisibleItems", "
 WIDGET_CAPABILITIES = frozenset({"get_progress_settings", "set_progress_settings", "get_slider_settings", "set_slider_settings", "get_combo_settings", "set_combo_settings"})
 BUTTON_CAPABILITIES = frozenset({"get_button_settings", "set_button_settings", "get_button_state_resources", "set_button_state_resources"})
 VISUAL_CAPABILITIES = frozenset({"get_graph_settings", "set_graph_settings", "get_image_display", "set_image_display", "get_filter_settings", "set_filter_settings"})
+RESOURCE_MOVE_CAPABILITIES = frozenset({"move_resource"})
 
 
 class BridgeError(RuntimeError):
@@ -259,6 +260,9 @@ class BridgeClient:
         if action == "apply_batch" and isinstance((params or {}).get("operations"), list):
             requested.update(op.get("action") for op in params["operations"] if isinstance(op, dict) and isinstance(op.get("action"), str))
         list_operations = (params or {}).get("operations", []) if action == "apply_batch" else [{"action": action, "params": params or {}}]
+        missing = (requested & RESOURCE_MOVE_CAPABILITIES) - set(status.get("capabilities", []))
+        if missing:
+            raise BridgeError(f"FairyGUI Agent Bridge 缺少通用资源移动能力：{', '.join(sorted(missing))}，请同步并重新加载 0.21.2 或更高版本插件。")
         object_ext_required: set[str] = set()
         if "convert_object" in requested:
             object_ext_required.add("convert_object")

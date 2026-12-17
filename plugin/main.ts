@@ -11,7 +11,7 @@ const App = FairyEditor.App;
 const previousRunInBackground = UnityEngine.Application.runInBackground;
 UnityEngine.Application.runInBackground = true;
 
-const BRIDGE_VERSION = "0.21.1";
+const BRIDGE_VERSION = "0.21.2";
 const PROTOCOL_VERSION = "2.0";
 const POLL_INTERVAL_FRAMES = 6;
 const STATUS_MIN_INTERVAL_MS = 1000;
@@ -1657,7 +1657,8 @@ function writeStatus(): void {
             "get_progress_settings", "set_progress_settings", "get_slider_settings", "set_slider_settings", "get_combo_settings", "set_combo_settings",
             "get_graph_settings", "set_graph_settings", "get_image_display", "set_image_display", "get_filter_settings", "set_filter_settings",
             "get_relations", "add_relation", "remove_relation", "get_loader", "set_loader",
-            "create_loader3d", "loader3d_layout", "controller_page_remarks", "convert_object"
+            "create_loader3d", "loader3d_layout", "controller_page_remarks", "convert_object",
+            "move_resource"
         ]
     };
     // 每个实例独立写入心跳和队列；旧窗口不能覆盖目标实例的身份或抢走指令。
@@ -2037,6 +2038,782 @@ function createComponent(params: any): any {
     markPackageChanged(pkg);
     const document = params.openAfterCreate === false ? null : openDocument({ url: item.GetURL() });
     return describeCreatedItem(item, "created", requestedName, folderPath, document);
+}
+
+function normalizeMoveConflictPolicy(value: any): string {
+    const policy = String(value === undefined || value === null || value === "" ? "error" : value).toLowerCase();
+    if (policy !== "error" && policy !== "auto_rename" && policy !== "skip" && policy !== "replace")
+        throw new Error(`未知移动冲突策略：${policy}`);
+    return policy;
+}
+
+function normalizeMoveDependencyMode(value: any): string {
+    const mode = String(value === undefined || value === null || value === "" ? "selection" : value).toLowerCase();
+    if (mode !== "selection" && mode !== "same_package_unexported" && mode !== "same_package")
+        throw new Error(`未知跨包依赖模式：${mode}`);
+    return mode;
+}
+
+function isWindowsPathSystem(): boolean {
+    return String(IOPath.DirectorySeparatorChar) === "\\" || Number(IOPath.DirectorySeparatorChar) === 92;
+}
+
+function normalizeDiskPathForCompare(value: string): string {
+    const full = String(IOPath.GetFullPath(value)).replace(/[\\/]+$/, "");
+    return isWindowsPathSystem() ? full.toLowerCase() : full;
+}
+
+function resolveItemDiskPath(pkg: FairyEditor.FPackage, item: FairyEditor.FPackageItem): string {
+    if (item && item.file) {
+        const rawFile = String(item.file);
+        return String(IOPath.GetFullPath(IOPath.IsPathRooted(rawFile) ? rawFile : IOPath.Combine(pkg.basePath, rawFile)));
+    }
+    const relFolder = normalizePackagePath(item ? item.path : "/").replace(/^\/+|\/+$/g, "");
+    const fileName = String((item && (item.fileName || item.name)) || "");
+    const combined = relFolder ? IOPath.Combine(pkg.basePath, relFolder, fileName) : IOPath.Combine(pkg.basePath, fileName);
+    return String(IOPath.GetFullPath(combined));
+}
+
+function packageXmlResourceMap(pkg: FairyEditor.FPackage): { [id: string]: { tag: string, id: string, name: string, path: string } } {
+    const xmlPath = IOPath.Combine(pkg.basePath, "package.xml");
+    if (!IOFile.Exists(xmlPath))
+        throw new Error(`包登记文件不存在：${xmlPath}`);
+    const XmlType = (CS as any).FairyGUI.Utils.XML;
+    const xml = new XmlType(String(IOFile.ReadAllText(xmlPath)));
+    const resources = xml.GetNode("resources");
+    const entries: { [id: string]: { tag: string, id: string, name: string, path: string } } = Object.create(null);
+    if (!resources)
+        return entries;
+    for (let i = 0; i < resources.elements.Count; i++) {
+        const node = resources.elements.get_Item(i);
+        const id = String(node.GetAttribute("id") || "");
+        if (!id)
+            continue;
+        entries[id] = {
+            tag: String(node.name || ""),
+            id,
+            name: String(node.GetAttribute("name") || ""),
+            path: normalizePackagePath(node.GetAttribute("path") || "/")
+        };
+    }
+    return entries;
+}
+
+function findConflictingItemInFolder(
+    pkg: FairyEditor.FPackage,
+    folderPath: string,
+    itemName: string,
+    itemFileName: string,
+    excludeItem: FairyEditor.FPackageItem = null
+): FairyEditor.FPackageItem {
+    const normalizedFolder = normalizePackagePath(folderPath);
+    const targetNameKey = String(itemName || "").toLowerCase();
+    const targetFileKey = String(itemFileName || itemName || "").toLowerCase();
+    for (let i = 0; i < pkg.items.Count; i++) {
+        const candidate = pkg.items.get_Item(i);
+        if (!candidate || candidate === excludeItem || candidate.isRoot || candidate.isBranchRoot)
+            continue;
+        if (candidate.branch)
+            continue;
+        if (normalizePackagePath(candidate.path) !== normalizedFolder)
+            continue;
+        const candNameKey = String(candidate.name || "").toLowerCase();
+        const candFileKey = String(candidate.fileName || candidate.name || "").toLowerCase();
+        if ((targetNameKey && candNameKey === targetNameKey) || (targetFileKey && candFileKey === targetFileKey))
+            return candidate;
+    }
+    return null;
+}
+
+function findUniqueMoveName(
+    pkg: FairyEditor.FPackage,
+    sourcePath: string,
+    targetPath: string,
+    item: FairyEditor.FPackageItem
+): string {
+    const baseName = String(item.name || "");
+    const rawFileName = String(item.fileName || baseName);
+    const ext = rawFileName.length > baseName.length && rawFileName.toLowerCase().indexOf(baseName.toLowerCase()) === 0
+        ? rawFileName.slice(baseName.length)
+        : String(IOPath.GetExtension(rawFileName) || "");
+    for (let index = 1; index <= 9999; index++) {
+        const candidateName = `${baseName}_${index}`;
+        const candidateFileName = `${candidateName}${ext}`;
+        // 先改名再移动时必须同时避开源目录与目标目录中的大小写碰撞。
+        if (!findConflictingItemInFolder(pkg, sourcePath, candidateName, candidateFileName, item)
+            && !findConflictingItemInFolder(pkg, targetPath, candidateName, candidateFileName, item))
+            return candidateName;
+    }
+    throw new Error(`无法为移动资源生成唯一名称：${baseName}`);
+}
+
+function collectFolderSubtreeItems(pkg: FairyEditor.FPackage, folderItem: FairyEditor.FPackageItem): FairyEditor.FPackageItem[] {
+    const prefix = normalizePackagePath(`${normalizePackagePath(folderItem.path)}${folderItem.name}`);
+    const result: FairyEditor.FPackageItem[] = [];
+    for (let i = 0; i < pkg.items.Count; i++) {
+        const candidate = pkg.items.get_Item(i);
+        if (!candidate || candidate === folderItem || candidate.isRoot || candidate.isBranchRoot || candidate.branch)
+            continue;
+        const candidatePath = normalizePackagePath(candidate.path);
+        if (candidatePath === prefix || candidatePath.indexOf(prefix) === 0)
+            result.push(candidate);
+    }
+    return result;
+}
+
+function resolveTargetPackageForMove(params: any, sourcePkg: FairyEditor.FPackage): FairyEditor.FPackage {
+    const hasTargetId = params.targetPackageId !== undefined && params.targetPackageId !== null && String(params.targetPackageId).trim() !== "";
+    const hasTargetName = params.targetPackage !== undefined && params.targetPackage !== null && String(params.targetPackage).trim() !== "";
+    if (!hasTargetId && !hasTargetName)
+        return sourcePkg;
+    let targetPkg: FairyEditor.FPackage = null;
+    if (hasTargetId)
+        targetPkg = App.project.GetPackage(String(params.targetPackageId).trim());
+    if (!targetPkg && hasTargetName)
+        targetPkg = App.project.GetPackageByName(String(params.targetPackage).trim());
+    if (!targetPkg)
+        verificationError("package_not_found", "未找到目标 FairyGUI 包，请确认 targetPackage 或 targetPackageId", {
+            targetPackage: params.targetPackage || null,
+            targetPackageId: params.targetPackageId || null
+        });
+    targetPkg.EnsureOpen();
+    return targetPkg;
+}
+
+function verifyPackageXmlMoveEntry(
+    pkg: FairyEditor.FPackage,
+    item: FairyEditor.FPackageItem,
+    expectedPath: string,
+    xmlMap: { [id: string]: { tag: string, id: string, name: string, path: string } }
+): void {
+    const entry = xmlMap[String(item.id)];
+    if (!entry)
+        throw new Error(`包 ${pkg.name} 的 package.xml 未登记资源：${item.id} (${item.name})`);
+    if (entry.path !== expectedPath)
+        throw new Error(`包 ${pkg.name} 的 package.xml 路径与预期不一致：预期 ${expectedPath}，实际 ${entry.path}`);
+    const expectedFileName = String(item.fileName || item.name || "");
+    if (expectedFileName && entry.name && entry.name.toLowerCase() !== expectedFileName.toLowerCase())
+        throw new Error(`包 ${pkg.name} 的 package.xml 文件名与预期不一致：预期 ${expectedFileName}，实际 ${entry.name}`);
+}
+
+function moveResource(params: any): any {
+    assertKnownKeys(params, [
+        "url", "packageId", "packageName", "itemId", "itemName", "itemPath",
+        "targetFolder", "targetPackage", "targetPackageId",
+        "createFolders", "conflictPolicy", "dependencyMode", "save"
+    ], "params");
+    if (typeof params.targetFolder !== "string")
+        throw new Error("targetFolder 必须是字符串（包根目录请传 \"/\" 或空串）");
+    for (const key of ["createFolders", "save"]) {
+        if (params[key] !== undefined && typeof params[key] !== "boolean")
+            throw new Error(`${key} 必须是布尔值`);
+    }
+
+    const targetPath = normalizePackagePath(params.targetFolder);
+    const createFolders = params.createFolders !== false;
+    const save = params.save !== false;
+    const conflictPolicy = normalizeMoveConflictPolicy(params.conflictPolicy);
+    const dependencyMode = normalizeMoveDependencyMode(params.dependencyMode);
+
+    let item: FairyEditor.FPackageItem;
+    try { item = resolveItem(params); }
+    catch (error) { verificationError("resource_not_found", String(error), {}); }
+
+    const sourcePkg = item.owner;
+    if (!sourcePkg)
+        verificationError("invalid_move_target", "资源缺少所属包信息", {});
+    sourcePkg.EnsureOpen();
+
+    if (item.isRoot || item.isBranchRoot || item === sourcePkg.rootItem)
+        verificationError("invalid_move_target", "不允许移动包根目录或分支根目录", { url: item.GetURL() });
+    if (item.branch)
+        verificationError("unsupported_resource_type", "暂不支持移动分支资源", { url: item.GetURL(), branch: item.branch });
+
+    const targetPkg = resolveTargetPackageForMove(params, sourcePkg);
+    const isCrossPackage = String(sourcePkg.id) !== String(targetPkg.id);
+    const isFolder = String(item.type) === String(FairyEditor.FPackageItemType.FOLDER);
+    const sourcePath = normalizePackagePath(item.path);
+
+    if (!isCrossPackage) {
+        if (params.dependencyMode !== undefined && dependencyMode !== "selection")
+            throw new Error("同包移动不支持 dependencyMode，请省略或使用 selection");
+        if (conflictPolicy === "replace")
+            throw new Error("同包移动不支持 conflictPolicy=replace（可能破坏已有资源引用）；请使用 error、skip 或 auto_rename");
+        if (isFolder) {
+            const sourceFolderPath = normalizePackagePath(`${sourcePath}${item.name}`);
+            if (targetPath === sourceFolderPath || targetPath.indexOf(sourceFolderPath) === 0)
+                verificationError("invalid_move_target", "不能将目录移动到自身或其子目录下", { sourceFolderPath, targetPath });
+        }
+    }
+    else if (isFolder) {
+        verificationError("unsupported_resource_type", "暂不支持跨包移动文件夹，请直接移动具体资源", { url: item.GetURL() });
+    }
+
+    // 脏文档守卫：禁止在存在未保存编辑时移动，避免磁盘文件与内存文档脱节或覆盖用户修改。
+    const subtreeItems = isFolder ? collectFolderSubtreeItems(sourcePkg, item) : [item];
+    if (App.docView && App.docView.FindDocument) {
+        for (const entry of subtreeItems) {
+            const openDoc = App.docView.FindDocument(entry.GetURL());
+            if (openDoc && openDoc.isModified)
+                verificationError("document_dirty", `待移动资源存在未保存的打开文档，请先保存或放弃后再移动：${entry.name}`, {
+                    url: entry.GetURL(),
+                    documentTitle: openDoc.displayTitle || entry.name
+                });
+        }
+    }
+    if (isCrossPackage && App.docView && App.docView.HasUnsavedDocuments && App.docView.HasUnsavedDocuments()) {
+        verificationError("document_dirty", "跨包移动可能更新工程内引用文档；当前存在未保存的打开文档，请先保存或放弃后再移动", {});
+    }
+
+    // 同包同目录幂等处理：不触发冗余写操作，同时在 save=true 时核对包登记已落盘。
+    if (!isCrossPackage && sourcePath === targetPath) {
+        const before = describeItem(item);
+        const oldUrl = String(item.GetURL());
+        let saved = false;
+        let persisted = !save;
+        const savedPackages: string[] = [];
+        if (save) {
+            const checkItems = isFolder ? subtreeItems.filter(entry => String(entry.type) !== String(FairyEditor.FPackageItemType.FOLDER)) : [item];
+            let diskMatches = true;
+            try {
+                const xmlMap = packageXmlResourceMap(sourcePkg);
+                for (const entry of checkItems)
+                    verifyPackageXmlMoveEntry(sourcePkg, entry, normalizePackagePath(entry.path), xmlMap);
+            }
+            catch (_) { diskMatches = false; }
+            if (!diskMatches) {
+                try {
+                    sourcePkg.Save();
+                    const xmlMap = packageXmlResourceMap(sourcePkg);
+                    for (const entry of checkItems)
+                        verifyPackageXmlMoveEntry(sourcePkg, entry, normalizePackagePath(entry.path), xmlMap);
+                    saved = true;
+                    savedPackages.push(String(sourcePkg.name));
+                }
+                catch (error) {
+                    verificationError("persistence_failed", String(error), { scope: "move_resource", mode: "same_package", before, diskState: "unknown" });
+                }
+            }
+            persisted = true;
+        }
+        return {
+            operation: "noop",
+            mode: "same_package",
+            changed: false,
+            skipped: false,
+            urlChanged: false,
+            oldUrl,
+            newUrl: oldUrl,
+            sourcePackage: String(sourcePkg.name),
+            targetPackage: String(targetPkg.name),
+            sourceFolder: sourcePath,
+            targetFolder: targetPath,
+            before,
+            after: before,
+            movedItems: [],
+            updatedReferenceCount: 0,
+            affectedPackages: [],
+            saved,
+            persisted,
+            savedPackages,
+            packageModified: false,
+            requiresSave: !persisted,
+            diskWrite: saved,
+            undoable: false
+        };
+    }
+
+    // 预检目标目录是否存在；必须放在冲突检查前校验但不提前落盘建目录，避免失败残留空文件夹。
+    const targetFolderExists = targetPath === "/" ? targetPkg.rootItem : targetPkg.GetItemByPath(targetPath);
+    if (targetPath !== "/") {
+        if (targetFolderExists && String(targetFolderExists.type) !== String(FairyEditor.FPackageItemType.FOLDER))
+            throw new Error(`包 ${targetPkg.name} 中的目标路径不是目录：${targetPath}`);
+        if (!targetFolderExists && !createFolders)
+            verificationError("folder_not_found", `包 ${targetPkg.name} 中不存在目标目录：${targetPath}`, { targetPackage: targetPkg.name, targetFolder: targetPath });
+    }
+
+    if (!isCrossPackage) {
+        const before = describeItem(item);
+        const oldUrl = String(item.GetURL());
+        const oldDiskPath = resolveItemDiskPath(sourcePkg, item);
+        const conflict = findConflictingItemInFolder(sourcePkg, targetPath, String(item.name || ""), String(item.fileName || ""), item);
+        if (conflict) {
+            if (conflictPolicy === "error") {
+                verificationError("resource_conflict", `目标目录 ${targetPath} 已存在同名资源：${conflict.name}`, {
+                    targetPackage: sourcePkg.name,
+                    targetFolder: targetPath,
+                    conflict: describeItem(conflict)
+                });
+            }
+            if (conflictPolicy === "skip") {
+                return {
+                    operation: "skipped",
+                    mode: "same_package",
+                    changed: false,
+                    skipped: true,
+                    reason: "target_conflict",
+                    conflict: describeItem(conflict),
+                    urlChanged: false,
+                    oldUrl,
+                    newUrl: oldUrl,
+                    sourcePackage: String(sourcePkg.name),
+                    targetPackage: String(sourcePkg.name),
+                    sourceFolder: sourcePath,
+                    targetFolder: targetPath,
+                    before,
+                    after: before,
+                    movedItems: [],
+                    updatedReferenceCount: 0,
+                    affectedPackages: [],
+                    saved: false,
+                    persisted: true,
+                    savedPackages: [],
+                    packageModified: false,
+                    requiresSave: false,
+                    diskWrite: false,
+                    undoable: false
+                };
+            }
+        }
+
+        const renameTo = conflict && conflictPolicy === "auto_rename"
+            ? findUniqueMoveName(sourcePkg, sourcePath, targetPath, item)
+            : null;
+        const trackedSubtree = isFolder
+            ? subtreeItems.filter(entry => String(entry.type) !== String(FairyEditor.FPackageItemType.FOLDER)).map(entry => ({
+                item: entry,
+                id: String(entry.id),
+                oldUrl: String(entry.GetURL()),
+                oldPath: normalizePackagePath(entry.path),
+                oldDiskPath: resolveItemDiskPath(sourcePkg, entry)
+            }))
+            : [];
+
+        let mutated = false;
+        try {
+            if (targetPath !== "/" && !targetFolderExists)
+                sourcePkg.EnsurePathExists(targetPath, true);
+            clearAgentHistory();
+            if (renameTo) {
+                mutated = true;
+                sourcePkg.RenameItem(item, renameTo);
+            }
+            mutated = true;
+            sourcePkg.MoveItem(item, targetPath);
+            markPackageChanged(sourcePkg);
+
+            const actualPath = normalizePackagePath(item.path);
+            if (actualPath !== targetPath)
+                throw new Error(`移动后资源路径未更新：预期 ${targetPath}，实际 ${actualPath}`);
+
+            const after = describeItem(item);
+            const newUrl = String(item.GetURL());
+            const newDiskPath = resolveItemDiskPath(sourcePkg, item);
+            const savedPackages: string[] = [];
+
+            if (save) {
+                sourcePkg.Save();
+                savedPackages.push(String(sourcePkg.name));
+                const xmlMap = packageXmlResourceMap(sourcePkg);
+                if (!isFolder) {
+                    verifyPackageXmlMoveEntry(sourcePkg, item, targetPath, xmlMap);
+                    if (!IOFile.Exists(newDiskPath))
+                        throw new Error(`移动后目标文件不存在：${newDiskPath}`);
+                    if (normalizeDiskPathForCompare(oldDiskPath) !== normalizeDiskPathForCompare(newDiskPath) && IOFile.Exists(oldDiskPath))
+                        throw new Error(`移动后源路径仍残留旧文件：${oldDiskPath}`);
+                }
+                else {
+                    if (!IODirectory.Exists(newDiskPath))
+                        throw new Error(`移动后目标目录不存在：${newDiskPath}`);
+                    const expectedPrefix = normalizePackagePath(`${targetPath}${item.name}`);
+                    for (const child of trackedSubtree) {
+                        const childPath = normalizePackagePath(child.item.path);
+                        if (childPath !== expectedPrefix && childPath.indexOf(expectedPrefix) !== 0)
+                            throw new Error(`目录移动后子资源路径异常：${child.item.name} -> ${childPath}`);
+                        verifyPackageXmlMoveEntry(sourcePkg, child.item, childPath, xmlMap);
+                        const childDisk = resolveItemDiskPath(sourcePkg, child.item);
+                        if (!IOFile.Exists(childDisk))
+                            throw new Error(`目录移动后子资源文件不存在：${childDisk}`);
+                    }
+                }
+            }
+
+            const movedItems = isFolder
+                ? trackedSubtree.map(child => ({
+                    id: child.id,
+                    name: String(child.item.name),
+                    type: String(child.item.type),
+                    isSource: false,
+                    oldUrl: child.oldUrl,
+                    newUrl: String(child.item.GetURL()),
+                    oldPath: child.oldPath,
+                    newPath: normalizePackagePath(child.item.path),
+                    autoRenamed: false
+                }))
+                : [{
+                    id: String(item.id),
+                    name: String(item.name),
+                    type: String(item.type),
+                    isSource: true,
+                    oldUrl,
+                    newUrl,
+                    oldPath: sourcePath,
+                    newPath: targetPath,
+                    autoRenamed: Boolean(renameTo)
+                }];
+
+            return {
+                operation: "moved",
+                mode: "same_package",
+                changed: true,
+                skipped: false,
+                autoRenamed: Boolean(renameTo),
+                urlChanged: oldUrl !== newUrl,
+                oldUrl,
+                newUrl,
+                sourcePackage: String(sourcePkg.name),
+                targetPackage: String(sourcePkg.name),
+                sourceFolder: sourcePath,
+                targetFolder: targetPath,
+                before,
+                after,
+                movedItems,
+                updatedReferenceCount: 0,
+                affectedPackages: [String(sourcePkg.name)],
+                saved: save,
+                persisted: save,
+                savedPackages,
+                packageModified: !save,
+                requiresSave: !save,
+                diskWrite: true,
+                undoable: false
+            };
+        }
+        catch (error) {
+            if (error && error.code)
+                throw error;
+            verificationError("persistence_failed", String(error), {
+                scope: "move_resource",
+                mode: "same_package",
+                before,
+                after: describeItem(item),
+                mutationMayHaveOccurred: mutated,
+                diskState: "unknown",
+                rollbackAttempted: false
+            });
+        }
+    }
+
+    // 跨包移动：使用 FairyGUI 原生 CopyHandler(..., isMove=true) 迁移资源并同步更新全工程引用。
+    const CopyHandlerType = (FairyEditor as any).CopyHandler;
+    if (!CopyHandlerType)
+        verificationError("unsupported_host_api", "当前 FairyGUI Editor 宿主未提供 CopyHandler 跨包移动接口", {});
+
+    const seekLevelEnum = (FairyEditor as any).DependencyQuery && (FairyEditor as any).DependencyQuery.SeekLevel;
+    const seekLevelMap: { [key: string]: number } = {
+        selection: seekLevelEnum && seekLevelEnum.SELECTION !== undefined ? seekLevelEnum.SELECTION : 0,
+        same_package_unexported: seekLevelEnum && seekLevelEnum.SAME_PACKAGE_BUT_NOT_EXPORTED !== undefined ? seekLevelEnum.SAME_PACKAGE_BUT_NOT_EXPORTED : 1,
+        same_package: seekLevelEnum && seekLevelEnum.SAME_PACKAGE !== undefined ? seekLevelEnum.SAME_PACKAGE : 2
+    };
+    const overrideEnum = CopyHandlerType.OverrideOption || {};
+    const overrideMap: { [key: string]: number } = {
+        error: overrideEnum.RENAME !== undefined ? overrideEnum.RENAME : 0,
+        auto_rename: overrideEnum.RENAME !== undefined ? overrideEnum.RENAME : 0,
+        replace: overrideEnum.REPLACE !== undefined ? overrideEnum.REPLACE : 1,
+        skip: overrideEnum.SKIP !== undefined ? overrideEnum.SKIP : 2
+    };
+
+    const ItemListType = puerts.$generic((CS as any).System.Collections.Generic.List$1, (FairyEditor as any).FPackageItem);
+    const sourceList = new ItemListType();
+    sourceList.Add(item);
+
+    const handler = new CopyHandlerType();
+    handler.InitWithItems(sourceList, targetPkg, targetPath, seekLevelMap[dependencyMode]);
+
+    const plannedItems: Array<{
+        item: FairyEditor.FPackageItem,
+        isSource: boolean,
+        oldId: string,
+        oldUrl: string,
+        oldPath: string,
+        targetPath: string,
+        name: string,
+        fileName: string,
+        type: string,
+        oldDiskPath: string
+    }> = [];
+    const depList = handler.resultList;
+    if (depList) {
+        for (let i = 0; i < depList.Count; i++) {
+            const dep = depList.get_Item(i);
+            if (!dep || !dep.item)
+                continue;
+            const depItem = dep.item;
+            const depTargetPath = normalizePackagePath(dep.targetPath || targetPath);
+            plannedItems.push({
+                item: depItem,
+                isSource: Boolean(dep.isSource) || String(depItem.id) === String(item.id),
+                oldId: String(depItem.id),
+                oldUrl: String(depItem.GetURL()),
+                oldPath: normalizePackagePath(depItem.path),
+                targetPath: depTargetPath,
+                name: String(depItem.name || ""),
+                fileName: String(depItem.fileName || depItem.name || ""),
+                type: String(depItem.type || ""),
+                oldDiskPath: resolveItemDiskPath(depItem.owner || sourcePkg, depItem)
+            });
+        }
+    }
+    if (!plannedItems.length) {
+        plannedItems.push({
+            item,
+            isSource: true,
+            oldId: String(item.id),
+            oldUrl: String(item.GetURL()),
+            oldPath: sourcePath,
+            targetPath,
+            name: String(item.name || ""),
+            fileName: String(item.fileName || item.name || ""),
+            type: String(item.type || ""),
+            oldDiskPath: resolveItemDiskPath(sourcePkg, item)
+        });
+    }
+
+    const before = describeItem(item);
+    const oldUrl = String(item.GetURL());
+    const conflicts: any[] = [];
+    const conflictByOldId: { [id: string]: FairyEditor.FPackageItem } = Object.create(null);
+    for (const plan of plannedItems) {
+        const existing = findConflictingItemInFolder(targetPkg, plan.targetPath, plan.name, plan.fileName, null);
+        if (existing) {
+            conflictByOldId[plan.oldId] = existing;
+            conflicts.push({
+                sourceUrl: plan.oldUrl,
+                sourceName: plan.name,
+                targetFolder: plan.targetPath,
+                existing: describeItem(existing)
+            });
+        }
+    }
+    const hasConflict = conflicts.length > 0 || Number(handler.existsItemCount || 0) > 0;
+    if (hasConflict && conflictPolicy === "error") {
+        verificationError("resource_conflict", `目标包 ${targetPkg.name} 中已存在同名资源，拒绝跨包移动`, {
+            targetPackage: targetPkg.name,
+            targetFolder: targetPath,
+            existsItemCount: Number(handler.existsItemCount || 0),
+            conflicts
+        });
+    }
+    if (conflictPolicy === "skip" && plannedItems.length === 1 && conflictByOldId[String(item.id)]) {
+        return {
+            operation: "skipped",
+            mode: "cross_package",
+            changed: false,
+            skipped: true,
+            reason: "target_conflict",
+            conflict: describeItem(conflictByOldId[String(item.id)]),
+            urlChanged: false,
+            oldUrl,
+            newUrl: oldUrl,
+            sourcePackage: String(sourcePkg.name),
+            targetPackage: String(targetPkg.name),
+            sourceFolder: sourcePath,
+            targetFolder: targetPath,
+            before,
+            after: before,
+            movedItems: [],
+            updatedReferenceCount: 0,
+            affectedPackages: [],
+            saved: false,
+            persisted: true,
+            savedPackages: [],
+            packageModified: false,
+            requiresSave: false,
+            diskWrite: false,
+            undoable: false
+        };
+    }
+
+    // 记录跨包移动前引用了待移动资源的其他包，便于在 save=true 时一并保存更新后的引用方包。
+    const affectedPkgMap: { [id: string]: FairyEditor.FPackage } = Object.create(null);
+    affectedPkgMap[String(sourcePkg.id)] = sourcePkg;
+    affectedPkgMap[String(targetPkg.id)] = targetPkg;
+    let updatedReferenceCount = 0;
+    const DependencyQueryType = (FairyEditor as any).DependencyQuery;
+    if (DependencyQueryType) {
+        for (const plan of plannedItems) {
+            try {
+                const query = new DependencyQueryType();
+                query.QueryReferences(App.project, plan.oldUrl);
+                const refs = query.references;
+                if (refs) {
+                    updatedReferenceCount += Number(refs.Count || 0);
+                    for (let i = 0; i < refs.Count; i++) {
+                        const refInfo = refs.get_Item(i);
+                        if (refInfo && refInfo.ownerPkg)
+                            affectedPkgMap[String(refInfo.ownerPkg.id)] = refInfo.ownerPkg;
+                    }
+                }
+            }
+            catch (_) { /* 依赖查询不可用时不阻断原生跨包移动。 */ }
+        }
+    }
+
+    const existingTargetIds = new Set<string>();
+    for (let i = 0; i < targetPkg.items.Count; i++)
+        existingTargetIds.add(String(targetPkg.items.get_Item(i).id));
+
+    let mutated = false;
+    try {
+        if (targetPath !== "/" && !targetFolderExists)
+            targetPkg.EnsurePathExists(targetPath, true);
+        clearAgentHistory();
+        mutated = true;
+        handler.Copy(targetPkg, overrideMap[conflictPolicy], true);
+        sourcePkg.SetChanged();
+        targetPkg.SetChanged();
+        App.project.SetChanged();
+        writeStatus();
+
+        const addedTargetItems: FairyEditor.FPackageItem[] = [];
+        for (let i = 0; i < targetPkg.items.Count; i++) {
+            const candidate = targetPkg.items.get_Item(i);
+            if (!existingTargetIds.has(String(candidate.id)))
+                addedTargetItems.push(candidate);
+        }
+
+        const matchedNewIds = new Set<string>();
+        const movedEntries: Array<{
+            plan: typeof plannedItems[0],
+            targetItem: FairyEditor.FPackageItem,
+            removedFromSource: boolean,
+            skipped: boolean
+        }> = [];
+        for (const plan of plannedItems) {
+            const stillInSource = sourcePkg.GetItem(plan.oldId);
+            const removedFromSource = !stillInSource;
+            let matched: FairyEditor.FPackageItem = null;
+            // 优先从本次新增条目中按目录、类型与文件名精确匹配；auto_rename 时退化到同目录同类型新增项。
+            matched = addedTargetItems.find(candidate =>
+                !matchedNewIds.has(String(candidate.id))
+                && normalizePackagePath(candidate.path) === plan.targetPath
+                && String(candidate.type) === plan.type
+                && (String(candidate.fileName || candidate.name).toLowerCase() === plan.fileName.toLowerCase()
+                    || String(candidate.name).toLowerCase() === plan.name.toLowerCase())
+            ) || null;
+            if (!matched && conflictPolicy === "auto_rename") {
+                matched = addedTargetItems.find(candidate =>
+                    !matchedNewIds.has(String(candidate.id))
+                    && normalizePackagePath(candidate.path) === plan.targetPath
+                    && String(candidate.type) === plan.type
+                ) || null;
+            }
+            if (!matched && (conflictPolicy === "replace" || conflictPolicy === "skip")) {
+                matched = findConflictingItemInFolder(targetPkg, plan.targetPath, plan.name, plan.fileName, null);
+            }
+            if (matched)
+                matchedNewIds.add(String(matched.id));
+            movedEntries.push({
+                plan,
+                targetItem: matched,
+                removedFromSource,
+                skipped: conflictPolicy === "skip" && !removedFromSource && Boolean(conflictByOldId[plan.oldId])
+            });
+        }
+
+        const primaryEntry = movedEntries.find(entry => entry.plan.oldId === String(item.id)) || movedEntries[0];
+        if (!primaryEntry || (!primaryEntry.targetItem && !primaryEntry.skipped))
+            throw new Error(`跨包移动后未在目标包 ${targetPkg.name} 中定位到主资源：${before.name}`);
+
+        const savedPackages: string[] = [];
+        const affectedPackages = Object.keys(affectedPkgMap).map(id => String(affectedPkgMap[id].name));
+        if (save) {
+            if (App.docView && App.docView.HasUnsavedDocuments && App.docView.HasUnsavedDocuments() && App.docView.SaveAllDocuments)
+                App.docView.SaveAllDocuments();
+            for (const pkgId of Object.keys(affectedPkgMap)) {
+                const affectedPkg = affectedPkgMap[pkgId];
+                if (!affectedPkg)
+                    continue;
+                affectedPkg.Save();
+                savedPackages.push(String(affectedPkg.name));
+            }
+            const sourceXmlMap = packageXmlResourceMap(sourcePkg);
+            const targetXmlMap = packageXmlResourceMap(targetPkg);
+            for (const entry of movedEntries) {
+                if (entry.targetItem) {
+                    const expectedEntryPath = entry.plan.isSource ? targetPath : normalizePackagePath(entry.targetItem.path);
+                    verifyPackageXmlMoveEntry(targetPkg, entry.targetItem, expectedEntryPath, targetXmlMap);
+                    const newDisk = resolveItemDiskPath(targetPkg, entry.targetItem);
+                    if (!IOFile.Exists(newDisk))
+                        throw new Error(`跨包移动后目标文件不存在：${newDisk}`);
+                }
+                if (entry.removedFromSource) {
+                    if (sourceXmlMap[entry.plan.oldId])
+                        throw new Error(`跨包移动后源包 ${sourcePkg.name} 的 package.xml 仍残留条目：${entry.plan.oldId}`);
+                    if (IOFile.Exists(entry.plan.oldDiskPath))
+                        throw new Error(`跨包移动后源路径仍残留旧文件：${entry.plan.oldDiskPath}`);
+                }
+            }
+        }
+
+        const primaryTarget = primaryEntry.targetItem;
+        const after = primaryTarget ? describeItem(primaryTarget) : before;
+        const newUrl = primaryTarget ? String(primaryTarget.GetURL()) : oldUrl;
+        const movedItems = movedEntries.map(entry => ({
+            oldId: entry.plan.oldId,
+            newId: entry.targetItem ? String(entry.targetItem.id) : null,
+            name: entry.targetItem ? String(entry.targetItem.name) : entry.plan.name,
+            type: entry.plan.type,
+            isSource: entry.plan.isSource,
+            oldUrl: entry.plan.oldUrl,
+            newUrl: entry.targetItem ? String(entry.targetItem.GetURL()) : entry.plan.oldUrl,
+            oldPath: entry.plan.oldPath,
+            newPath: entry.targetItem ? normalizePackagePath(entry.targetItem.path) : entry.plan.oldPath,
+            removedFromSource: entry.removedFromSource,
+            skipped: entry.skipped,
+            autoRenamed: Boolean(entry.targetItem && String(entry.targetItem.name) !== entry.plan.name)
+        }));
+
+        return {
+            operation: primaryEntry.skipped ? "skipped" : "moved",
+            mode: "cross_package",
+            changed: movedItems.some(entry => entry.removedFromSource || entry.newUrl !== entry.oldUrl),
+            skipped: primaryEntry.skipped,
+            autoRenamed: Boolean(primaryTarget && String(primaryTarget.name) !== before.name),
+            urlChanged: oldUrl !== newUrl,
+            oldUrl,
+            newUrl,
+            sourcePackage: String(sourcePkg.name),
+            targetPackage: String(targetPkg.name),
+            sourceFolder: sourcePath,
+            targetFolder: targetPath,
+            dependencyMode,
+            before,
+            after,
+            movedItems,
+            updatedReferenceCount,
+            affectedPackages,
+            saved: save,
+            persisted: save,
+            savedPackages,
+            packageModified: !save,
+            requiresSave: !save,
+            diskWrite: true,
+            undoable: false
+        };
+    }
+    catch (error) {
+        if (error && error.code)
+            throw error;
+        verificationError("persistence_failed", String(error), {
+            scope: "move_resource",
+            mode: "cross_package",
+            before,
+            mutationMayHaveOccurred: mutated,
+            diskState: "unknown",
+            rollbackAttempted: false
+        });
+    }
 }
 
 function normalizeConflictPolicy(value: any): string {
@@ -6024,6 +6801,7 @@ function handleCommand(request: AgentRequest): any {
         get_loader3d: true, set_loader3d: true, capture_document: true, fix_spine_anchor: true,
         open_document: true,
         create_component: true,
+        move_resource: true,
         import_image: true,
         import_font: true,
         create_button: true,
@@ -6162,6 +6940,9 @@ function handleCommand(request: AgentRequest): any {
 
         case "create_component":
             return createComponent(params);
+
+        case "move_resource":
+            return moveResource(params);
 
         case "import_image":
             return importImage(params);

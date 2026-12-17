@@ -24,7 +24,7 @@ mcp = FastMCP(
         "先确认工程和文档；布局优先 get_objects 定向读取后 apply_batch，一次提交多个对象，避免逐属性循环 MCP。"
         "计划绑定 document_url/revision/operation_key，超时先 get_batch_result；批量失败可部分执行，不自动回滚。"
         "视觉按明确状态矩阵用 capture_states 集中截图；先按设计稿及素材可见边界规划，再修改和校准。文档属性和对象修改默认不保存；"
-        "创建组件或按钮会新增包资源，导入/替换图片、声音和 MovieClip 会写入磁盘，调用前必须确认包、目录、名称和冲突策略。"
+        "创建组件或按钮会新增包资源，导入/替换图片、声音、MovieClip 以及移动资源会写入磁盘，调用前必须确认包、目录、名称和冲突策略。"
         "Transition 编辑与已有 MovieClip 更新支持 Agent undo/redo；新建/删除资源不能完整撤销，且资源写入不能由 fgui_discard_document 回滚。"
         "动画预览只改变 Editor 当前状态，不保存资源默认属性。"
         "Gear 编辑前先读取配置；set_gear 完整替换一个 Gear，未列页面回退默认值。display 空列表表示全页可见。"
@@ -78,17 +78,18 @@ def _resource_target(
     package_name: str | None,
     item_name: str | None,
     item_path: str | None,
+    item_id: str | None = None,
 ) -> dict[str, str]:
     if url and url.strip():
-        if package_name or item_name or item_path:
-            raise ValueError("url 不能与 package_name/item_name/item_path 同时提供")
+        if package_name or item_name or item_path or item_id:
+            raise ValueError("url 不能与 package_name/item_name/item_path/item_id 同时提供")
         return {"url": url.strip()}
     if not package_name or not package_name.strip():
-        raise ValueError("必须提供 url，或 package_name 与 item_name/item_path")
-    choices = [("itemName", item_name), ("itemPath", item_path)]
+        raise ValueError("必须提供 url，或 package_name 与 item_name/item_path/item_id")
+    choices = [("itemName", item_name), ("itemPath", item_path), ("itemId", item_id)]
     selected = [(key, value.strip()) for key, value in choices if value and value.strip()]
     if len(selected) != 1:
-        raise ValueError("使用 package_name 时，item_name、item_path 必须且只能提供一个")
+        raise ValueError("使用 package_name 时，item_name、item_path、item_id 必须且只能提供一个")
     key, value = selected[0]
     return {"packageName": package_name.strip(), key: value}
 
@@ -166,6 +167,42 @@ def fgui_create_component(
     if extension_id:
         params["extensionId"] = extension_id
     return _client.call("create_component", params)
+
+
+@mcp.tool()
+def fgui_move_resource(
+    target_folder: str,
+    url: str | None = None,
+    package_name: str | None = None,
+    item_name: str | None = None,
+    item_path: str | None = None,
+    item_id: str | None = None,
+    target_package: str | None = None,
+    create_folders: bool = True,
+    conflict_policy: Literal["error", "auto_rename", "skip", "replace"] = "error",
+    dependency_mode: Literal["selection", "same_package_unexported", "same_package"] = "selection",
+    save: bool = True,
+    timeout_seconds: float = 120,
+) -> dict[str, Any]:
+    """移动 FairyGUI 包内资源（支持同包目录整理与跨包迁移），同步更新包登记及跨包引用。
+
+    默认 save=true 立即保存涉及包的 package.xml 并做磁盘与登记回读校验；不支持 Agent undo。
+    同包移动保留 itemId 与 ui:// URL（不支持 replace）；跨包移动会更新 URL 与工程引用，
+    并可通过 dependency_mode 控制是否携带同包依赖资源。存在未保存打开文档时默认拒绝。
+    """
+    if timeout_seconds <= 0 or timeout_seconds > 1800:
+        raise ValueError("timeout_seconds 必须在 0 到 1800 之间")
+    params: dict[str, Any] = {
+        **_resource_target(url, package_name, item_name, item_path, item_id),
+        "targetFolder": target_folder,
+        "createFolders": create_folders,
+        "conflictPolicy": conflict_policy,
+        "dependencyMode": dependency_mode,
+        "save": save,
+    }
+    if target_package and target_package.strip():
+        params["targetPackage"] = target_package.strip()
+    return _client.call("move_resource", params, timeout=timeout_seconds)
 
 
 @mcp.tool()
