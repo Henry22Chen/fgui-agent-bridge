@@ -11,7 +11,7 @@ const App = FairyEditor.App;
 const previousRunInBackground = UnityEngine.Application.runInBackground;
 UnityEngine.Application.runInBackground = true;
 
-const BRIDGE_VERSION = "0.21.2";
+const BRIDGE_VERSION = "0.21.3";
 const PROTOCOL_VERSION = "2.0";
 const POLL_INTERVAL_FRAMES = 6;
 const STATUS_MIN_INTERVAL_MS = 1000;
@@ -1658,7 +1658,7 @@ function writeStatus(): void {
             "get_graph_settings", "set_graph_settings", "get_image_display", "set_image_display", "get_filter_settings", "set_filter_settings",
             "get_relations", "add_relation", "remove_relation", "get_loader", "set_loader",
             "create_loader3d", "loader3d_layout", "controller_page_remarks", "convert_object",
-            "move_resource"
+            "move_resource", "create_package"
         ]
     };
     // 每个实例独立写入心跳和队列；旧窗口不能覆盖目标实例的身份或抢走指令。
@@ -2011,6 +2011,187 @@ function describeCreatedItem(
         packageModified: true,
         requiresSave: true
     };
+}
+
+function normalizePackageConflictPolicy(value: any): string {
+    const policy = String(value === undefined || value === null || value === "" ? "error" : value).toLowerCase();
+    if (policy !== "error" && policy !== "reuse" && policy !== "auto_rename")
+        throw new Error(`未知建包冲突策略：${policy}`);
+    return policy;
+}
+
+function findPackageByNameIgnoreCase(packageName: string): FairyEditor.FPackage {
+    const key = String(packageName || "").toLowerCase();
+    const list = App.project.allPackages;
+    for (let i = 0; i < list.Count; i++) {
+        const candidate = list.get_Item(i);
+        if (candidate && String(candidate.name || "").toLowerCase() === key)
+            return candidate;
+    }
+    return null;
+}
+
+function hasDiskPackageFolder(packageName: string): boolean {
+    if (!App.project || !App.project.assetsPath)
+        return false;
+    const candidatePath = IOPath.Combine(App.project.assetsPath, packageName);
+    return Boolean(IODirectory.Exists(candidatePath) || IOFile.Exists(candidatePath));
+}
+
+function validatePackageName(value: any): string {
+    const name = validateResourceName(value, "packageName");
+    if (name !== String(value || ""))
+        throw new Error(`packageName 不能包含首尾空白：${JSON.stringify(value)}`);
+    const FProjectType = (FairyEditor as any).FProject;
+    if (FProjectType && typeof FProjectType.ValidateName === "function") {
+        // FairyGUI 原生 ValidateName 返回清洗后的合法名称而非错误文本；若结果为空或与原名不同则拒绝。
+        const validated = String(FProjectType.ValidateName(name) || "");
+        if (!validated || validated !== name)
+            throw new Error(`无效的 FairyGUI 包名：${name}`);
+    }
+    return name;
+}
+
+function verifyPackageDescriptionXml(pkg: FairyEditor.FPackage): string {
+    const xmlPath = IOPath.Combine(pkg.basePath, "package.xml");
+    if (!IODirectory.Exists(pkg.basePath))
+        throw new Error(`新建包目录不存在：${pkg.basePath}`);
+    if (!IOFile.Exists(xmlPath))
+        throw new Error(`新建包登记文件不存在：${xmlPath}`);
+    const XmlType = (CS as any).FairyGUI.Utils.XML;
+    const xml = new XmlType(String(IOFile.ReadAllText(xmlPath)));
+    if (String(xml.name) !== "packageDescription")
+        throw new Error(`package.xml 根节点异常：${String(xml.name)}`);
+    const xmlId = String(xml.GetAttribute("id") || "");
+    if (!xmlId || xmlId !== String(pkg.id))
+        throw new Error(`package.xml 的包 ID 与预期不一致：预期 ${pkg.id}，实际 ${xmlId}`);
+    return xmlPath;
+}
+
+function createPackage(params: any): any {
+    assertKnownKeys(params, ["packageName", "conflictPolicy", "save"], "params");
+    if (!App.project || !App.project.opened)
+        throw new Error("FairyGUI 工程尚未打开");
+    if (params.save !== undefined && typeof params.save !== "boolean")
+        throw new Error("save 必须是布尔值");
+
+    const requestedName = validatePackageName(params.packageName);
+    const conflictPolicy = normalizePackageConflictPolicy(params.conflictPolicy);
+    const save = params.save !== false;
+
+    const existingPkg = findPackageByNameIgnoreCase(requestedName);
+    const diskOccupied = hasDiskPackageFolder(requestedName);
+
+    if (existingPkg) {
+        if (conflictPolicy === "reuse") {
+            existingPkg.EnsureOpen();
+            let xmlPath = IOPath.Combine(existingPkg.basePath, "package.xml");
+            let persisted = !save;
+            if (save) {
+                try {
+                    xmlPath = verifyPackageDescriptionXml(existingPkg);
+                    persisted = true;
+                }
+                catch (_) {
+                    existingPkg.Save();
+                    xmlPath = verifyPackageDescriptionXml(existingPkg);
+                    persisted = true;
+                }
+            }
+            return {
+                operation: "reused",
+                requestedName,
+                actualName: String(existingPkg.name),
+                autoRenamed: false,
+                created: false,
+                changed: false,
+                package: describePackage(existingPkg),
+                packageXmlPath: xmlPath,
+                saved: false,
+                persisted,
+                diskWrite: false,
+                undoable: false
+            };
+        }
+        if (conflictPolicy === "error") {
+            verificationError("package_conflict", `包已存在：${existingPkg.name}`, {
+                requestedName,
+                existingPackage: describePackage(existingPkg)
+            });
+        }
+    }
+    else if (diskOccupied && conflictPolicy !== "auto_rename") {
+        verificationError("package_conflict", `工程 assets 目录下已存在同名目录或文件，无法创建包：${requestedName}`, {
+            requestedName,
+            path: IOPath.Combine(App.project.assetsPath, requestedName)
+        });
+    }
+
+    let actualName = requestedName;
+    if (existingPkg || diskOccupied) {
+        let resolved = "";
+        for (let index = 1; index <= 9999; index++) {
+            const candidate = `${requestedName}_${index}`;
+            if (!findPackageByNameIgnoreCase(candidate) && !hasDiskPackageFolder(candidate)) {
+                resolved = candidate;
+                break;
+            }
+        }
+        if (!resolved)
+            throw new Error(`无法为新包生成唯一名称：${requestedName}`);
+        actualName = resolved;
+    }
+
+    let createdPkg: FairyEditor.FPackage = null;
+    let mutated = false;
+    try {
+        clearAgentHistory();
+        mutated = true;
+        createdPkg = App.project.CreatePackage(actualName);
+        if (!createdPkg)
+            throw new Error(`创建包失败：${actualName}`);
+        createdPkg.EnsureOpen();
+        createdPkg.SetChanged();
+        App.project.SetChanged();
+        writeStatus();
+
+        let xmlPath = IOPath.Combine(createdPkg.basePath, "package.xml");
+        if (save) {
+            createdPkg.Save();
+            App.project.Save();
+            if (!App.project.GetPackage(String(createdPkg.id)) || !App.project.GetPackageByName(String(createdPkg.name)))
+                throw new Error(`创建包后未能从工程中回读包登记：${createdPkg.name}`);
+            xmlPath = verifyPackageDescriptionXml(createdPkg);
+        }
+
+        return {
+            operation: "created",
+            requestedName,
+            actualName: String(createdPkg.name),
+            autoRenamed: String(createdPkg.name) !== requestedName,
+            created: true,
+            changed: true,
+            package: describePackage(createdPkg),
+            packageXmlPath: xmlPath,
+            saved: save,
+            persisted: save,
+            diskWrite: true,
+            undoable: false
+        };
+    }
+    catch (error) {
+        if (error && error.code)
+            throw error;
+        verificationError("persistence_failed", String(error), {
+            scope: "create_package",
+            requestedName,
+            actualName,
+            package: createdPkg ? describePackage(createdPkg) : null,
+            mutationMayHaveOccurred: mutated,
+            diskState: "unknown",
+            rollbackAttempted: false
+        });
+    }
 }
 
 function createComponent(params: any): any {
@@ -6800,6 +6981,7 @@ function handleCommand(request: AgentRequest): any {
         create_controller: true, add_controller_page: true, rename_controller_page: true, set_controller_page: true,
         get_loader3d: true, set_loader3d: true, capture_document: true, fix_spine_anchor: true,
         open_document: true,
+        create_package: true,
         create_component: true,
         move_resource: true,
         import_image: true,
@@ -6937,6 +7119,9 @@ function handleCommand(request: AgentRequest): any {
 
         case "open_document":
             return describeDocument(openDocument(params));
+
+        case "create_package":
+            return createPackage(params);
 
         case "create_component":
             return createComponent(params);

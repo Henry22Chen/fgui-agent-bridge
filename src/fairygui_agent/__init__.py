@@ -1,4 +1,4 @@
 """FairyGUI Agent Bridge 的共享 Python 客户端与 MCP 服务。"""
 
-__version__ = "0.21.2"
+__version__ = "0.21.3"
 PROTOCOL_VERSION = "2.0"

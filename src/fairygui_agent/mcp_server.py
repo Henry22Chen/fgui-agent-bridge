@@ -125,6 +125,29 @@ def fgui_list_packages() -> list[dict[str, Any]]:
 
 
 @mcp.tool()
+def fgui_create_package(
+    package_name: str,
+    conflict_policy: Literal["error", "reuse", "auto_rename"] = "error",
+    save: bool = True,
+) -> dict[str, Any]:
+    """在当前 FairyGUI 工程中创建新包；这是磁盘写入操作，默认保存并回读 package.xml。
+
+    conflict_policy 支持：
+    - error（默认）：同名包或同名磁盘目录存在时拒绝（大小写不敏感）；
+    - reuse：包已存在时直接打开并复用，不写入磁盘；
+    - auto_rename：冲突时自动追加数字后缀生成唯一包名。
+    """
+    return _client.call(
+        "create_package",
+        {
+            "packageName": package_name,
+            "conflictPolicy": conflict_policy,
+            "save": save,
+        },
+    )
+
+
+@mcp.tool()
 def fgui_list_items(package_name: str, item_type: str | None = None) -> dict[str, Any]:
     """列出指定包中的资源，可按 FairyGUI 资源类型过滤。"""
     params: dict[str, Any] = {"packageName": package_name}

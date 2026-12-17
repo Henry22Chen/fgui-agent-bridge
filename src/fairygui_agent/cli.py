@@ -54,6 +54,19 @@ def build_parser() -> argparse.ArgumentParser:
     subparsers.add_parser("project", help="读取当前工程")
     subparsers.add_parser("packages", help="列出所有包")
 
+    create_package_parser = subparsers.add_parser(
+        "create-package",
+        help="在当前 FairyGUI 工程中创建新包，默认保存并回读 package.xml",
+    )
+    create_package_parser.add_argument("package_name", help="新包名称")
+    create_package_parser.add_argument(
+        "--conflict",
+        dest="conflict_policy",
+        choices=("error", "reuse", "auto_rename"),
+        default="error",
+    )
+    create_package_parser.add_argument("--no-save", action="store_true", help="创建后不立即保存包与工程")
+
     items_parser = subparsers.add_parser("items", help="列出包内资源")
     items_parser.add_argument("package_name")
     items_parser.add_argument("--type", dest="item_type")
@@ -573,6 +586,13 @@ def main() -> int:
         elif args.command == "open":
             action = "open_document"
             params = {"packageName": args.package_name, "itemName": args.item_name}
+        elif args.command == "create-package":
+            action = "create_package"
+            params = {
+                "packageName": args.package_name,
+                "conflictPolicy": args.conflict_policy,
+                "save": not args.no_save,
+            }
         elif args.command == "create-component":
             action = "create_component"
             params = {

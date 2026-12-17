@@ -2,11 +2,11 @@
 
 通过 MCP (Model Context Protocol) 或 CLI，让 AI 编程 Agent（如 Cursor、Claude、Codex、VS Code 等）以结构化指令直接操作 FairyGUI Editor，实现自动拼 UI 界面、动效制作与一键发布。
 
-- **版本**：`0.21.2`
+- **版本**：`0.21.3`
 - **队列协议**：`2.0`
 - **已验证 FairyGUI Editor**：`6.1.4`
 - **通信方式**：本地 JSON 队列 + MCP stdio
-- **MCP 工具数**：125；完整参数与布局枚举见 [当前能力参考](.agents/skills/fgui-agent-bridge/references/current-capabilities.md)
+- **MCP 工具数**：126；完整参数与布局枚举见 [当前能力参考](.agents/skills/fgui-agent-bridge/references/current-capabilities.md)
 
 > **说明**：Bridge 仓库与业务 FairyGUI 工程分开存放。FairyGUI 工程只需安装轻量插件；在宿主 IDE 中可按需安装 Skill 提高 AI 操作准确率。
 
@@ -61,7 +61,9 @@ Windows 连接会核对插件报告的当前工程目录、PID、进程启动时
 
 安装源：[Henry22Chen/fgui-agent-bridge](https://github.com/Henry22Chen/fgui-agent-bridge)。Bridge 放在本机固定工具目录，与业务 FairyGUI 工程分开；同一开发者的多个工作副本可复用一份安装。Codex 推荐将本机启动信息放在用户级配置，将工程相对路径放在项目级配置。
 
-当前发布版本为 `0.21.2`，对应 Git 标签 `v0.21.2`。优先遵循业务项目明确指定的发布标签；未指定时使用本节的发布版本。安装来源必须包含标签，不能以默认分支或开发分支替代固定版本。
+当前发布版本为 `0.21.3`，对应 Git 标签 `v0.21.3`。优先遵循业务项目明确指定的发布标签；未指定时使用本节的发布版本。安装来源必须包含标签，不能以默认分支或开发分支替代固定版本。
+
+`0.21.3` 新增创建包能力 `fgui_create_package`（CLI：`create-package`），经原生 `FProject.CreatePackage` 在工程内新建包，支持 `error` / `reuse` / `auto_rename` 冲突策略、大小写及磁盘残留目录碰撞校验，默认保存包与工程并回读校验 `package.xml`；共 126 个 MCP 工具，协议仍为 `2.0`。
 
 `0.21.2` 新增通用资源移动与包登记同步能力 `fgui_move_resource`（CLI：`move-resource`），支持同包目录整理（保留稳定 `itemId` 与 `ui://` URL）及跨包资源迁移（经原生 `CopyHandler` 同步更新工程引用并可按需携带同包依赖），写前检查脏文档、冲突（含大小写碰撞）与目录循环，默认保存涉及包的 `package.xml` 并执行磁盘与登记回读校验；共 125 个 MCP 工具，协议仍为 `2.0`。
 

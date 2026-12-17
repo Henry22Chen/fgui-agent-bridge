@@ -53,6 +53,7 @@ description: 当通过 MCP、CLI 或源码使用和维护独立 FGUI Agent Bridg
 - 按明确状态矩阵用 `fgui_capture_states` 一次截图并恢复指定控制器，联系图编号对应 metadata 标签；集中比较同画布/同状态，不能把生成图当视觉通过。
 - 已授权的界面任务可自主选择源 XML 编辑，无需另行申请许可；只读分析可直接读取 XML。Editor 持有目标文档时，先 `fgui_begin_external_edit` 交接干净文档，写入后 `fgui_finish_external_edit` 在完整快照未变时重载并回读；确认无人持有或独占隔离工程时可离线编辑并检查 XML/ID/引用。不得仅凭 MCP 离线判断无人持有，不覆盖用户未保存内容或并发变化。完整流程与缺口报告见[编辑计划](references/editing-plans.md)。调用计时看 `fgui_diagnostics`。
 
+- 新建包使用 `fgui_create_package`，支持 `error`（默认拒绝同名包或磁盘残留目录）、`reuse`（复用已有包）与 `auto_rename`，默认 `save=true` 立即保存包与工程并回读 `package.xml`。
 - 新建组件使用 `fgui_create_component`，明确包、目录、名称、宽高、导出状态和冲突策略。
 - 原生 Text/RichText/InputText/Loader/Loader3D/List/Group/Graph 使用 `fgui_create_object`，创建到当前文档根下。保存分组必须传 `group_member_ids`，分组边界由成员决定；默认不保存，无完整结构撤销。
 - 已配置对象使用 `fgui_duplicate_objects` 复制根下直属对象；组自动展开成员，内部 Relation/groupId 重映射，外部引用默认拒绝、显式 preserve 保留。用 `refs={源ID:别名}` 声明多个批量结果，不能冒用单一 create ref。先 `fgui_get_child_order` 读取全序，再 `fgui_reorder_objects` 提交覆盖全部对象的 ID 清单；详见[对象结构编辑](references/object-structure.md)。
