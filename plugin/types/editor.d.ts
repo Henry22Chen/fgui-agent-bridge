@@ -43,6 +43,7 @@ declare namespace CS {
 
     namespace FairyEditor {
         const App: any;
+        const EditorEvents: any;
         const ProcessUtil: any;
         const ComponentTemplates: any;
         const FObjectType: any;

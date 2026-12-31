@@ -208,6 +208,26 @@ def build_parser() -> argparse.ArgumentParser:
     import_sound_parser.add_argument("--no-create-folders", action="store_true")
     import_sound_parser.add_argument("--import-timeout", type=float, default=120.0)
 
+    import_spine_parser = subparsers.add_parser("import-spine", help="从本地路径导入 Spine（.skel/.skel.bytes/.json + atlas + PNG）")
+    import_spine_parser.add_argument("package_name")
+    import_spine_parser.add_argument("source_path")
+    import_spine_parser.add_argument("--atlas", dest="atlas_path", help="显式指定 .atlas.txt/.atlas 路径，默认同目录同名")
+    import_spine_parser.add_argument("--texture", dest="texture_paths", action="append", help="显式指定 PNG 路径（多页可重复传入），默认按 atlas 自动解析")
+    import_spine_parser.add_argument("--folder", dest="folder_path", default="")
+    import_spine_parser.add_argument("--name", dest="resource_name")
+    import_spine_parser.add_argument("--conflict", dest="conflict_policy", choices=("error", "auto_rename", "replace"), default="error")
+    import_spine_parser.add_argument("--not-exported", action="store_true")
+    import_spine_parser.add_argument("--no-create-folders", action="store_true")
+    import_spine_parser.add_argument("--no-fix-spine", action="store_true", help="导入后不自动重算包围盒与锚点")
+    import_spine_parser.add_argument("--no-save", action="store_true", help="导入后不立即保存 package.xml")
+    import_spine_parser.add_argument("--import-timeout", type=float, default=120.0)
+
+    reload_package_parser = subparsers.add_parser("reload-package", help="刷新 Editor 内存中的包资源列表")
+    reload_package_parser.add_argument("--package", dest="package_name", help="目标包名；省略时刷新并汇总全工程")
+    reload_package_parser.add_argument("--package-id", dest="package_id", help="目标包 ID")
+    reload_package_parser.add_argument("--keep-assets", action="store_true", help="刷新前不卸载包内已加载资源缓存")
+    reload_package_parser.add_argument("--reload-timeout", type=float, default=15.0)
+
     create_movieclip_parser = subparsers.add_parser("create-movieclip", help="用有序图片序列创建 MovieClip")
     create_movieclip_parser.add_argument("package_name")
     create_movieclip_parser.add_argument("movieclip_name")
@@ -369,7 +389,7 @@ def build_parser() -> argparse.ArgumentParser:
     loader_set.add_argument("--save", action="store_true")
     loader_set.add_argument("--skip-name-validation", action="store_true")
     loader_set.add_argument("--no-fix-spine", action="store_true", help="绑定时不修复/保存 Spine 资源包")
-    spine_fix = subparsers.add_parser("fix-spine-anchor", help="按 SpineFixer 修复包内 Spine 并保存资源包")
+    spine_fix = subparsers.add_parser("fix-spine-anchor", help="独立重算包内 Spine（4.0~4.2 .skel 或 .json）包围盒与锚点并保存资源包")
     spine_fix.add_argument("url")
     capture = subparsers.add_parser("capture-document", help="截图返回文件元数据；缺图要求人工验证，不回滚")
     capture.add_argument("--scale", type=float, default=1)
@@ -762,6 +782,36 @@ def main() -> int:
             if args.resource_name:
                 params["resourceName"] = args.resource_name
             command_timeout = args.import_timeout
+        elif args.command == "import-spine":
+            action = "import_spine"
+            params = {
+                "packageName": args.package_name,
+                "sourcePath": str(Path(args.source_path).expanduser().resolve()),
+                "folderPath": args.folder_path,
+                "conflictPolicy": args.conflict_policy,
+                "exported": not args.not_exported,
+                "createFolders": not args.no_create_folders,
+                "fixSpine": not args.no_fix_spine,
+                "save": not args.no_save,
+            }
+            if args.atlas_path:
+                params["atlasPath"] = str(Path(args.atlas_path).expanduser().resolve())
+            if args.texture_paths:
+                params["texturePaths"] = [str(Path(path).expanduser().resolve()) for path in args.texture_paths]
+            if args.resource_name:
+                params["resourceName"] = args.resource_name
+            command_timeout = args.import_timeout
+        elif args.command == "reload-package":
+            action = "reload_package"
+            params = {
+                "unloadAssets": not args.keep_assets,
+                "timeoutMs": int(min(60000, max(500, args.reload_timeout * 1000))),
+            }
+            if args.package_name:
+                params["packageName"] = args.package_name
+            if args.package_id:
+                params["packageId"] = args.package_id
+            command_timeout = args.reload_timeout + 5
         elif args.command == "create-movieclip":
             action = "create_movieclip"
             params = {

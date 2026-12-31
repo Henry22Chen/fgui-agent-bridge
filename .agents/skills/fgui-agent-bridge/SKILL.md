@@ -57,7 +57,8 @@ description: 当通过 MCP、CLI 或源码使用和维护独立 FGUI Agent Bridg
 - 新建组件使用 `fgui_create_component`，明确包、目录、名称、宽高、导出状态和冲突策略。
 - 原生 Text/RichText/InputText/Loader/Loader3D/List/Group/Graph 使用 `fgui_create_object`，创建到当前文档根下。保存分组必须传 `group_member_ids`，分组边界由成员决定；默认不保存，无完整结构撤销。
 - 已配置对象使用 `fgui_duplicate_objects` 复制根下直属对象；组自动展开成员，内部 Relation/groupId 重映射，外部引用默认拒绝、显式 preserve 保留。用 `refs={源ID:别名}` 声明多个批量结果，不能冒用单一 create ref。先 `fgui_get_child_order` 读取全序，再 `fgui_reorder_objects` 提交覆盖全部对象的 ID 清单；详见[对象结构编辑](references/object-structure.md)。
-- 图片、字体与声音导入使用绝对本地路径（`fgui_import_image` / `fgui_import_font` / `fgui_import_sound`）；`replace` 是磁盘覆盖，不能由文档放弃回滚。
+- 图片、字体、声音与 Spine 导入使用绝对本地路径（`fgui_import_image` / `fgui_import_font` / `fgui_import_sound` / `fgui_import_spine`）；`replace` 是磁盘覆盖，不能由文档放弃回滚。`fgui_import_spine` 独立内置（不依赖外部插件），支持 `.skel`/`.skel.bytes`/`.json` + `.atlas.txt`/`.atlas` + 单页/多页 PNG，默认自动执行内置包围盒与锚点重算并保存 `package.xml`；`replace` 原路径覆盖保留原 `itemId`/URL 和引用。
+- 外部磁盘变更后使用 `fgui_reload_package` 刷新 Editor 内存包资源列表（底层调用原生 `App.RefreshProject()`，拒绝未保存脏文档，可选卸载缓存并返回单包或全工程增删改差异）。
 - 包内资源移动使用 `fgui_move_resource`，支持同包目录整理（保留 `itemId` 与 `ui://` URL，不支持 `replace`）及跨包迁移（可按 `dependency_mode` 携带同包依赖并同步更新工程引用）；默认 `save=true` 立即保存涉及包的 `package.xml` 并回读校验，存在未保存打开文档时默认拒绝，不支持 Agent undo。
 - 组件与资源克隆使用 `fgui_copy_resource`，支持同包复制（`DuplicateItem`，仅复制主资源并保留同包引用，不支持 `replace`）及跨包整组件克隆（`CopyHandler isMove=false`，默认 `dependency_mode="same_package_unexported"` 携带未导出同包私有依赖，保留源包资源和外部引用不变），支持 `target_name`、`exported` 与冲突策略；默认 `save=true` 保存目标包 `package.xml` 并校验目标落盘与源包完好，存在未保存打开文档时默认拒绝，不支持 Agent undo。
 - 动画编辑先用 `fgui_list_transitions` / `fgui_get_transition` 读取，再用 `fgui_upsert_transition` 进行整段声明式更新，或用关键帧原子工具局部修改；时间单位是 frame。全部原生 Transition 轨道均使用类型化 JSON。
@@ -78,7 +79,7 @@ description: 当通过 MCP、CLI 或源码使用和维护独立 FGUI Agent Bridg
 - 分组成员用 `fgui_get_group` / `fgui_set_group`，空 ID 解除分组；布局关系用 `fgui_get_relations` / `fgui_add_relation` / `fgui_remove_relation`。只改当前文档直属对象及同层/父级引用，拒绝循环和继承只读关系；默认不保存，`save=true` 保存整个组件并核对原生 XML。
 - 实例配置先 `fgui_get_component_instance`，再用 `fgui_set_component_instance_controller` 或 `fgui_set_component_instance_property` 设置单个直属实例的控制器、文本/图标覆盖值；不为修改一个实例而打开并改写共享组件定义。控制器须已导出，内部属性须已暴露；字符串含空串，不支持 null 清除。
 - 组件定义用 `fgui_get_component_properties` / `fgui_upsert_component_property` / `fgui_remove_component_property` 管理当前根组件的文本(0)/图标(1)映射，内部路径用点号；控制器导出、别名、首页与页面备注用 `fgui_set_controller_properties(settings={exported,alias,pageRemarks})`（`create_controller` / `add_controller_page` 也支持直接传入页面备注）。实例与定义的五个写操作均可批量，说明见[组件属性](references/component-properties.md)。
-- Spine：先 `fgui_get_loader3d` 再 `fgui_set_loader3d`；仅编辑直属 Loader3D 的已有包内资源。导入后的修复用 `fgui_fix_spine_anchor`；绑定/插入时默认修复，包保存边界见下文。
+- Spine：导入/更新用 `fgui_import_spine`（默认自动修复包围盒、锚点与 `pma=false` 并写入 `package.xml`）；已有资源用 `fgui_get_loader3d` / `fgui_set_loader3d` 编辑直属 Loader3D。独立重算用内置 `fgui_fix_spine_anchor`（支持 Spine 4.0~4.2 `.skel` 与 `.json`，不依赖外部插件）；绑定/插入时默认修复，包保存边界见下文。
 - 高级 Gear：get/set_gear 支持 look、animation、font_size、display2；百分比 XY 同时提供绝对值与比例，tween 是保留省略字段的补丁。remove_gear 删除整项并解绑，保留当前普通显示值；不假称恢复源默认值。类型矩阵、条件组合及原生预览边界见[Gear 生命周期](references/gear-lifecycle.md)。
 - 状态编辑：先读取 `fgui_get_controllers` / `fgui_get_gears` / `fgui_get_controller_actions`，再编辑页面、Gear 或联动。页面优先用稳定 ID；Gear set 完整替换单个 Gear，Action upsert 省略索引为追加、指定索引为完整替换单条，增删后重读索引。作用于当前根控制器或直属对象；联动可引用直属子组件，不写子组件资源。具体格式见能力参考。
 - 属性修改（如 `text`、`icon`、`font` 等白名单属性）进入 Agent 属性事务栈；结构创建、插入和删除没有完整结构快照撤销。
@@ -232,7 +233,7 @@ git diff --check
 - `verify_document` 可传入 `target + expected` 执行磁盘 XML 持久化比对，失败响应保留结构化 `error.details`（包含 `stage`、expected、actual、differences）。
 - Loader3D、Controller、Gear 和联动默认不保存，实际修改清空旧 Agent 历史，无完整撤销；`save=true` 保存整个组件并回读 XML，写入失败按实际响应报告，不假装已回滚。控制器改名/删除、页面删除/重排前先 get_controller_references；默认拒绝引用，local 只处理本地已验证引用，未知/外部范围拒绝写入。首页及联动顺序/跟随模式见[控制器生命周期](references/controller-lifecycle.md)。
 - 组件实例属性、组件定义映射和控制器导出设置也没有完整 Agent 撤销。定义仅编辑当前根组件；实例仅改父文档覆盖，保存时比对完整原生 XML。移除定义不扫描或清理其他文档已有覆盖；同一实例设置可能受内部 Gear/联动影响，失败保留实际修改。
-- SpineFixer 仅支持已验证的 Spine 4.2 二进制；绑定资源或插入 Spine 默认修复尺寸、锚点和 PMA 并保存所属包，独立于组件 `save=false`，不能由文档 undo/discard 回退。可显式 `fix_spine=false`；查询、截图和仅调整播放属性不修复。
+- 内置 Spine 包围盒锚点修复独立支持 Spine 4.0~4.2 `.skel` 与 `.json`（不依赖外部 SpineFixer 插件）；导入、绑定资源或插入 Spine 默认修复尺寸、锚点和 PMA 并保存所属包，独立于组件 `save=false`，不能由文档 undo/discard 回退。可显式 `fix_spine=false`；查询、截图和仅调整播放属性不修复。
 - 不允许删除根组件；不要把 `discard`、`undo` 和 `save` 混为同一语义。
 - 根组件点击穿透使用可序列化的 `opaque=false`；不要把无法持久化的根 `touchable` 宣称成功。
 - 不提交个人绝对路径、密钥、用户级 MCP 配置或本地项目配置中的 `fgui` 片段；相对工程路径以不自动加载的模板随 Git 分发。

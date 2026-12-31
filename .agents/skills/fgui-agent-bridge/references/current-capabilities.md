@@ -4,12 +4,12 @@
 
 ## 版本与通道
 
-- Bridge 版本：`0.21.4`（Git 标签 `v0.21.4`）
+- Bridge 版本：`0.21.5`（Git 标签 `v0.21.5`）
 - FairyGUI 插件 ID：`com.fgui.agent-bridge`
 - 代码与安装源：[Henry22Chen/fgui-agent-bridge](https://github.com/Henry22Chen/fgui-agent-bridge)；业务工程只安装插件与 Skill 快照
 - 队列协议：`2.0`
 - FairyGUI Editor 基线：`6.1.4`
-- MCP 工具数：127；`fgui_status`、`fgui_use_project` 和 `fgui_diagnostics` 为 Python 本地能力
+- MCP 工具数：129；`fgui_status`、`fgui_use_project` 和 `fgui_diagnostics` 为 Python 本地能力
 - 传输：MCP stdio；底层为目标工程 `.agent/` 下的本地 JSON 文件队列
 - 实例目录：`.agent/instances/<PID>-<启动时间>/` 内的 `requests`、`processing`、`responses` 和 `status.json`；根目录 `.agent/status.json` 只作诊断快照，`.agent/bridge.log` 为日志
 - Windows 校验插件当前工程路径、`editorProcessId`、`editorProcessStartedAt` 和真实进程 exe；启动时间是 UTC `yyyyMMddHHmmssfffffff` 文本，避免 PID 复用与浮点精度损失
@@ -27,11 +27,13 @@
 | `fgui_get_project` / `fgui_list_packages` | 无 | 读取工程或包 |
 | `fgui_create_package` | `package_name`、`conflict_policy=error/reuse/auto_rename`、`save=true` | 在当前工程创建新包，防护大小写及磁盘目录冲突，默认保存并回读 `package.xml` |
 | `fgui_list_items` | `package_name`, `item_type?` | 返回 `{package, items}` 对象，与插件响应一致 |
+| `fgui_reload_package` | `package_name?`, `package_id?`, `unload_assets=true`, `timeout_seconds=15` | 经原生 `App.RefreshProject()` 刷新 Editor 内存包资源列表，拒绝脏文档，返回单包或全工程增删改差异 |
 | `fgui_open_document` | `package_name`, `item_name` | 打开已有组件文档 |
 | `fgui_create_component` | 包、名称、尺寸、目录、扩展、导出、重名策略 | 新建组件资源 |
 | `fgui_move_resource` | `target_folder`、`url` 或 `package_name`+`item_name/item_path/item_id`、`target_package?`、`create_folders=true`、`conflict_policy=error/auto_rename/skip/replace`、`dependency_mode=selection/same_package_unexported/same_package`、`save=true` | 移动包内资源（同包目录整理或跨包迁移），写前拒绝脏文档/冲突/循环目录，默认保存涉及包 `package.xml` 并做磁盘回读校验 |
 | `fgui_copy_resource` | `url` 或 `package_name`+`item_name/item_path/item_id`、`target_package?`、`target_folder?`、`target_name?`、`create_folders=true`、`conflict_policy=error/auto_rename/skip/replace`、`dependency_mode=same_package_unexported/selection/same_package`、`exported?`、`save=true` | 克隆组件或资源（同包 `DuplicateItem` 或跨包 `CopyHandler isMove=false`），保留源包资源与既有引用，默认保存目标包 `package.xml` 并回读目标与源包完好性 |
 | `fgui_import_image` / `fgui_import_font` / `fgui_import_sound` | 包、绝对路径、目录、名称、冲突策略、导出 | 导入或替换本地资源 |
+| `fgui_import_spine` | 包、`source_path`、可选 `atlas_path`/`texture_paths`、目录、名称、冲突策略、导出、`fix_spine=true`、`save=true` | 独立导入或原路径覆盖 Spine 三件套（支持 `.skel`/`.skel.bytes`/`.json` 及多页 PNG），默认重算包围盒锚点并写入 `package.xml` |
 | `fgui_create_button` | 包、名称、尺寸、模式、状态图片、目录 | 创建 Common/Check/Radio 标准 Button |
 | `fgui_create_movieclip` | 包、名称、有序 `frame_paths`、FPS、延迟、Swing、目录 | 从本地图片序列创建/替换 MovieClip |
 | `fgui_get_movieclip` / `fgui_update_movieclip` / `fgui_remove_movieclip` | MovieClip 资源定位；更新可传帧、FPS、Speed、延迟、Swing | 读取、更新或显式强制删除 MovieClip |
@@ -72,7 +74,7 @@
 | `fgui_verify_document` | `max_depth`, target?, `expected?`, `read_xml=true`, `include_tree?` | 无 expected 为快照；有 expected 时默认省略树，仅比对 Editor/磁盘 XML |
 | `fgui_insert_object` / `fgui_remove_object` | 资源 URL、坐标 / 目标 | 插入已有资源或删除非根对象 |
 | `fgui_get_loader3d` / `fgui_set_loader3d` | 对象定位；读取 `include_asset_info=true`；修改 `resource_url?`, `animation_name?`, `skin_name?`, `playing?`, `loop?`, `frame?`, `save=false`, `verify=true`, `skip_name_validation=false`, `fix_spine=true` | 读取/修改直属 Loader3D 的包内 Spine；省略保持，空字符串清除 |
-| `fgui_fix_spine_anchor` | `url?` 或 `package_name` + `item_name/item_path` | 修复 Spine 包围盒、锚点及 PMA，保存包元数据 |
+| `fgui_fix_spine_anchor` | `url?` 或 `package_name` + `item_name/item_path` | 独立内置算法重算 Spine（4.0~4.2 `.skel` 或 `.json`）包围盒、锚点及 PMA，保存包元数据 |
 | `fgui_capture_document` | `scale=1`, `expected_document_url?` | 当前组件 PNG；MCP 返回图像块，CLI 返回文件元数据 |
 | `fgui_get_controllers` / `fgui_create_controller` | 无 / `name`, `page_names?`, `page_remarks?`, `save=false` | 读取根控制器/页面（含 remark）/当前页；创建空或带初始页面及备注的控制器 |
 | `fgui_get_controller_references` | controller_name、page_id? | 项目组件/打开文档只读引用预览，返回 complete、unknown 和影响文档 |
@@ -141,7 +143,7 @@
 - 所有本地导入路径均必须是绝对路径；导入和替换是磁盘写入。
 - `fgui_save_document` / `fgui_save_all` 保存文档和包改动；`fgui_discard_document` 只放弃当前文档未保存改动。
 - Loader3D、Controller、Gear、Action 与原生编辑接口默认不保存，实际编辑清空旧 Agent 历史，无完整撤销；无变化且不保存时保留历史。`save=true` 保存整个组件并回读 XML；Gear 校验目标全部 Gear，Action 校验内容和顺序，原生编辑核对 Editor 自己的序列化快照。图片九宫格保存作用于整个包并影响所有引用。保存失败报告磁盘状态，不声称成功或完整回滚；保留 `error.details`。
-- SpineFixer 只接受已验证的 Spine 4.2 二进制 .skel 有效导出包围盒，修复尺寸/锚点并设置 pma=false，回读 package.xml。绑定 resource_url 或插入 Spine 默认修复并保存所属包，独立于组件 save=false，不能用文档 undo/discard 回退；`resourceFix` 单独报告。`fix_spine=false` / `--no-fix-spine` 可跳过，只读及仅播放属性调整不修复，不提供 Spine 导入。
+- 内置 Spine 修复完全独立（不依赖外部 SpineFixer 插件），支持 Spine 4.0~4.2 二进制 `.skel` 及 `.json` 有效导出包围盒，修复尺寸/锚点并设置 `pma=false`，回读 `package.xml`。导入、绑定 `resource_url` 或插入 Spine 默认修复并保存所属包，独立于组件 `save=false`，不能用文档 undo/discard 回退；`resourceFix`/`spineFix` 单独报告。`fix_spine=false` / `--no-fix-spine` 可跳过，只读及仅播放属性调整不修复。
 - 截图需实际观察，资源、布局、遮挡与可见性大体正确即可。成功为 pending_review；缺图/坏图返回 manual_required，要求用户自行验证，保留修改，不自动回滚。结构、持久化和视觉结论分别报告；对象树存在 Spine 不等于已捕获其图像。
 - 截图范围：scale<=4、单边<=4096、总像素<=8388608、PNG<=16 MiB；仅写 `.agent/captures/`，一天前的本工具截图会清理。
 - 发布前先用 `fgui_get_publish_settings`。发布期间桥接会阻止资源、动画及文档写操作。
@@ -153,7 +155,7 @@
 - 基础：`status`、`ping`、`project`、`packages`、`items`、`open`、`active`、`tree`、`select`、`set`、`insert`、`remove`
 - 对象结构：`duplicate-objects TARGETS_JSON`、`get-child-order`、`reorder-objects ORDERED_IDS_JSON`、`convert-object`；复制支持偏移/名称/引用策略和多对象别名，转换支持 `--target-resource-url` / `--target-type` 及 `--no-preserve-size`，写入支持 `--save`。
 - 根容器：`get-container-settings`、`set-container-settings SETTINGS_JSON --save`，不带 target。扩展滚动沿用 `get/set-scroll-settings --path root` 或直属 List 定位。
-- 资源：`create-package`、`create-component`、`move-resource`、`copy-resource`、`create-button`、`import-image`、`import-font`、`import-sound`、`create-movieclip`、`get-movieclip`、`update-movieclip`、`remove-movieclip`、`get-loader3d`、`set-loader3d`、`fix-spine-anchor`
+- 资源：`create-package`、`create-component`、`move-resource`、`copy-resource`、`create-button`、`import-image`、`import-font`、`import-sound`、`import-spine`、`reload-package`、`create-movieclip`、`get-movieclip`、`update-movieclip`、`remove-movieclip`、`get-loader3d`、`set-loader3d`、`fix-spine-anchor`
 - Transition：`transitions`、`get-transition`、`upsert-transition`、`remove-transition`、`add-transition-item`、`update-transition-item`、`remove-transition-item`
 - 计划与交接：`get-objects`、`apply-batch PLAN.json`、`get-batch-result`、`capture-states`、`begin-external-edit`、`finish-external-edit`、`diagnostics`。批量计划字段使用 Bridge camelCase，全局 --timeout 仍在命令前。
 - 属性与验证：`replace-object-resource`、`get-text-style`、`set-text-style`、`set-properties`、`verify-document`、`capture-document`
@@ -169,7 +171,7 @@
 ## 关键限制
 
 - 兼容基线是 FairyGUI Editor `6.1.4`；其他 6.x 尚未完成真实环境矩阵验证。
-- Loader3D 专用接口支持已有包内 Spine；不包含 DragonBones、SWF、外部 Spine 导入或运行时游戏代码层动画控制。
+- Spine 专用接口支持三件套导入/更新、内置包围盒锚点重算与 Loader3D 编辑；不包含 DragonBones、SWF 或运行时游戏代码层动画控制。
 - 通用包资源的删除和重命名仍未开放；通用资源移动与克隆已分别通过 `fgui_move_resource`、`fgui_copy_resource` 开放（不支持跨包移动/克隆文件夹及分支资源），删除仍只提供带 `force` 和引用检查的 MovieClip 删除。
 - 不开放跨文档控制器引用自动迁移、自定义 Gear 曲线编辑、动画 timeScale/动画名/皮肤覆盖及跨多层子组件联动；文本样式不支持自动 external reload。
 - Windows Editor 6.1.4 已有隔离实测，未覆盖所有对象/业务组合；不等于业务工程发布和 Unity/设备验收。实现和自动回归入口见 `plugin/` 与 `tests/`；临时验证报告和截图仅本地保存，不纳入 Git。

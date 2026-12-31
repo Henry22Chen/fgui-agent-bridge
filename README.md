@@ -2,11 +2,11 @@
 
 通过 MCP (Model Context Protocol) 或 CLI，让 AI 编程 Agent（如 Cursor、Claude、Codex、VS Code 等）以结构化指令直接操作 FairyGUI Editor，实现自动拼 UI 界面、动效制作与一键发布。
 
-- **版本**：`0.21.4`
+- **版本**：`0.21.5`
 - **队列协议**：`2.0`
 - **已验证 FairyGUI Editor**：`6.1.4`
 - **通信方式**：本地 JSON 队列 + MCP stdio
-- **MCP 工具数**：127；完整参数与布局枚举见 [当前能力参考](.agents/skills/fgui-agent-bridge/references/current-capabilities.md)
+- **MCP 工具数**：129；完整参数与布局枚举见 [当前能力参考](.agents/skills/fgui-agent-bridge/references/current-capabilities.md)
 
 > **说明**：Bridge 仓库与业务 FairyGUI 工程分开存放。FairyGUI 工程只需安装轻量插件；在宿主 IDE 中可按需安装 Skill 提高 AI 操作准确率。
 
@@ -61,7 +61,9 @@ Windows 连接会核对插件报告的当前工程目录、PID、进程启动时
 
 安装源：[Henry22Chen/fgui-agent-bridge](https://github.com/Henry22Chen/fgui-agent-bridge)。Bridge 放在本机固定工具目录，与业务 FairyGUI 工程分开；同一开发者的多个工作副本可复用一份安装。Codex 推荐将本机启动信息放在用户级配置，将工程相对路径放在项目级配置。
 
-当前发布版本为 `0.21.4`，对应 Git 标签 `v0.21.4`。优先遵循业务项目明确指定的发布标签；未指定时使用本节的发布版本。安装来源必须包含标签，不能以默认分支或开发分支替代固定版本。
+当前发布版本为 `0.21.5`，对应 Git 标签 `v0.21.5`。优先遵循业务项目明确指定的发布标签；未指定时使用本节的发布版本。安装来源必须包含标签，不能以默认分支或开发分支替代固定版本。
+
+`0.21.5` 新增独立 Spine 资源导入/更新能力 `fgui_import_spine`（CLI：`import-spine`，不依赖外部插件，支持 `.skel`/`.skel.bytes`/`.json` + `.atlas.txt`/`.atlas` + 单页/多页 PNG 隔离临时目录导入、改名时自动重写 atlas 页引用、`replace` 原路径安全覆盖保留 `itemId`/引用、默认自动重算包围盒锚点并写入 `package.xml`），新增包列表刷新重载能力 `fgui_reload_package`（CLI：`reload-package`，拒绝脏文档、可选卸载缓存、经原生 `App.RefreshProject()` 刷新并返回单包或全工程增删改差异），并扩展内置独立 `fgui_fix_spine_anchor` 支持 Spine `4.0~4.2` `.skel` 与 `.json`；共 129 个 MCP 工具，协议仍为 `2.0`。
 
 `0.21.4` 新增同包/跨包整组件及资源克隆能力 `fgui_copy_resource`（CLI：`copy-resource`，同包走 `FPackage.DuplicateItem`，跨包走原生 `CopyHandler(..., isMove=false)`，默认 `dependency_mode="same_package_unexported"` 携带未导出同包依赖，支持 `target_name`、`exported` 与冲突策略并校验目标落盘与源包完好），同时补齐组件根节点 `customData` / `remark`（FairyGUI 根组件自定义数据统一落盘为 XML `<component remark="...">`，运行时对应 `GComponent.baseUserData`）及直属对象 `customData` 的读写与磁盘 XML 持久化校验（接入 `get/set_container_settings`、`get_objects`、`set_properties`、`set_property`、`verify_document` 及 `apply_batch`）；共 127 个 MCP 工具，协议仍为 `2.0`。
 
@@ -332,10 +334,10 @@ uv run fgui-agent preview-transition play fadeIn
 
 | 类别 | 工具名称 | 功能描述 |
 | :--- | :--- | :--- |
-| **连接与定位** | `fgui_status`、`fgui_ping`、`fgui_use_project`、`fgui_get_project`、`fgui_list_packages`、`fgui_list_items` | 检查连接状态、动态切换工程、查看包列表与包内资源 |
+| **连接与定位** | `fgui_status`、`fgui_ping`、`fgui_use_project`、`fgui_get_project`、`fgui_list_packages`、`fgui_list_items`、`fgui_reload_package` | 检查连接状态、动态切换工程、查看或重载刷新包与包内资源列表 |
 | **批量与交接** | `fgui_get_objects`、`fgui_apply_batch`、`fgui_get_batch_result`、`fgui_capture_states`、`fgui_begin_external_edit`、`fgui_finish_external_edit`、`fgui_diagnostics` | 一次请求执行跨对象计划、紧凑读取、多状态联系图、XML 交接及内部计时 |
 | **文档与对象** | `fgui_open_document`、`fgui_get_active_document`、`fgui_get_tree`、`fgui_select_object`、`fgui_insert_object`、`fgui_set_property`、`fgui_remove_object` | 打开组件、查看对象树、选中元件、修改属性及增删显示对象 |
-| **资源创建/导入** | `fgui_create_component`、`fgui_create_button`、`fgui_import_image`、`fgui_import_font`、`fgui_import_sound` | 新建组件/按钮，从本地绝对路径导入图片、字体与声音 |
+| **资源创建/导入** | `fgui_create_package`、`fgui_create_component`、`fgui_create_button`、`fgui_import_image`、`fgui_import_font`、`fgui_import_sound`、`fgui_import_spine`、`fgui_move_resource`、`fgui_copy_resource` | 新建包/组件/按钮，导入图片、字体、声音与 Spine 三件套，移动与克隆包资源 |
 | **MovieClip 序列帧** | `fgui_create_movieclip`、`fgui_get_movieclip`、`fgui_update_movieclip`、`fgui_remove_movieclip` | 从本地图片序列创建/更新序列帧动画（直接嵌入 `.jta`） |
 | **Transition 动效** | `fgui_list_transitions`、`fgui_get_transition`、`fgui_upsert_transition`、`fgui_remove_transition`、`fgui_add_transition_item`、`fgui_update_transition_item`、`fgui_remove_transition_item` | 声明式增改整段过渡动效，或原子化修改特定轨道关键帧 |
 | **动画预览** | `fgui_preview_animation` | 在编辑器中实时播放、暂停、停止、跳帧预览 Transition 或 MovieClip |
@@ -404,8 +406,8 @@ uv run fgui-agent preview-transition play fadeIn
 ## ⚠️ 当前限制
 
 - **兼容基线**：以 FairyGUI Editor `6.1.4` 为主要验证版本。
-- **动画类型**：支持 FairyGUI 原生 Transition、MovieClip，以及已有包内 Spine 的 Loader3D 属性操作与组件截图；不支持 DragonBones、SWF、外部 Spine 导入或 Unity 运行时换装。
-- **资源管理边界**：暂不支持通用包内资源的任意重命名与跨包移动；MovieClip 删除需带引用校验与 `force=true`。
+- **动画类型**：支持 FairyGUI 原生 Transition、MovieClip，以及 Spine 三件套导入/更新、内置包围盒锚点重算、Loader3D 属性操作与组件截图；不支持 DragonBones、SWF 或 Unity 运行时换装。
+- **资源管理边界**：通用资源移动与克隆已开放 `fgui_move_resource`/`fgui_copy_resource`；通用资源删除和独立重命名仍未开放，MovieClip 删除需带引用校验与 `force=true`。
 - **平台环境**：新增原生编辑能力已在 Windows FairyGUI Editor 6.1.4 隔离工程验证；未覆盖所有字体效果、运行预览或业务逻辑场景。
 
 ---
@@ -461,9 +463,9 @@ uv run python scripts/sync_to_project.py --choose-project --apply
 
 ## 0.8.5 审查修复与 SpineFixer
 
-- 新增 `fgui_fix_spine_anchor(url? | package_name + item_name/item_path)`，对应 CLI `fix-spine-anchor URL`。可在现有导入流程结束后独立调用；本轮没有增加 Spine 文件导入接口。
-- 算法来自工程 `SpineFixer`：读取 Spine **4.2 二进制 .skel** 的导出包围盒，宽高四舍五入，按原点比例和 Y 轴翻转换算 anchor，设置 `pma=false`。Editor 6.1.4 对小数锚点向零截断，MCP 显式使用相同宿主语义并回读校验。
-- 版本未知、头部截断、非有限值、零/负包围盒或整数越界明确失败，不猜测尺寸，不回退到默认 100×100。其它 Spine 版本或 JSON 格式暂不自动修复。
+- `fgui_fix_spine_anchor(url? | package_name + item_name/item_path)`，对应 CLI `fix-spine-anchor URL`。完全独立内置（不依赖外部 `SpineFixer` 插件），导入完成后可独立调用，也可由 `fgui_import_spine(fix_spine=true)` 自动执行。
+- 独立算法支持 Spine **4.0~4.2 二进制 `.skel`** 与 **`.json`** 的导出包围盒：宽高四舍五入，按原点比例和 Y 轴翻转换算 anchor，设置 `pma=false`。Editor 6.1.4 对小数锚点向零截断，MCP 显式使用相同宿主语义并回读校验。
+- 版本不支持（如 3.x 二进制）、头部截断、非有限值、零/负包围盒或整数越界明确失败，不猜测尺寸，不回退到默认 100×100。
 - `fgui_set_loader3d(resource_url=..., fix_spine=true)` 与 `fgui_insert_object(..., fix_spine=true)` 默认先修复 Spine；仅调整播放/皮肤而未传 resource_url 时不隐式修复。只读 get/capture 不写资源。
 - 修复会保存**所属包的元数据**（与原 SpineFixer 一致），并回读 package.xml。该资源写入独立于组件 `save=false`，不能由文档 undo/discard 回滚。结果用 `resourceFix` 分开报告；组件后续失败也保留已完成资源修复的信息。
 - 可显式传 `fix_spine=false`，CLI 为 `--no-fix-spine`，沿用已修复资源或自行处理不支持版本。旧插件缺少修复能力时拒绝默认自动修复请求，不会静默忽略参数。

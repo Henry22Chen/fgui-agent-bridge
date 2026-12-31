@@ -411,6 +411,74 @@ def fgui_import_sound(
 
 
 @mcp.tool()
+def fgui_import_spine(
+    package_name: str,
+    source_path: str,
+    atlas_path: str | None = None,
+    texture_paths: list[str] | None = None,
+    folder_path: str = "",
+    resource_name: str | None = None,
+    conflict_policy: Literal["error", "auto_rename", "replace"] = "error",
+    exported: bool = True,
+    create_folders: bool = True,
+    fix_spine: bool = True,
+    save: bool = True,
+    timeout_seconds: float = 120,
+) -> dict[str, Any]:
+    """从本地绝对路径导入 Spine 资源（.skel/.skel.bytes/.json + .atlas.txt/.atlas + PNG，支持多页图集）。
+
+    默认使用独立临时目录规范化三件套导入并写入 package.xml；conflict_policy="replace" 原路径覆盖同格式已有 Spine
+    并保留原 itemId、URL 和工程引用。默认独立执行内置包围盒与锚点重算（不依赖外部 SpineFixer 插件）。
+    """
+    if timeout_seconds <= 0 or timeout_seconds > 1800:
+        raise ValueError("timeout_seconds 必须在 0 到 1800 之间")
+    params: dict[str, Any] = {
+        "packageName": package_name,
+        "sourcePath": str(Path(source_path).expanduser().resolve()),
+        "folderPath": folder_path,
+        "conflictPolicy": conflict_policy,
+        "exported": exported,
+        "createFolders": create_folders,
+        "fixSpine": fix_spine,
+        "save": save,
+    }
+    if atlas_path:
+        params["atlasPath"] = str(Path(atlas_path).expanduser().resolve())
+    if texture_paths is not None:
+        if not texture_paths:
+            raise ValueError("texture_paths 不能为空列表；如需自动按图集解析请省略该参数")
+        params["texturePaths"] = [str(Path(path).expanduser().resolve()) for path in texture_paths]
+    if resource_name:
+        params["resourceName"] = resource_name
+    return _client.call("import_spine", params, timeout=timeout_seconds)
+
+
+@mcp.tool()
+def fgui_reload_package(
+    package_name: str | None = None,
+    package_id: str | None = None,
+    unload_assets: bool = True,
+    timeout_seconds: float = 15,
+) -> dict[str, Any]:
+    """刷新 FairyGUI Editor 内存中的包资源列表并回读变更摘要（底层调用原生 App.RefreshProject）。
+
+    可指定 package_name 或 package_id 核验单包增删变更；两者均省略时返回全工程各包差异。
+    存在未保存的打开文档时拒绝刷新，避免丢失编辑或触发模态弹窗。
+    """
+    if timeout_seconds < 1 or timeout_seconds > 120:
+        raise ValueError("timeout_seconds 必须在 1 到 120 之间")
+    params: dict[str, Any] = {
+        "unloadAssets": unload_assets,
+        "timeoutMs": int(min(60000, max(500, timeout_seconds * 1000))),
+    }
+    if package_name:
+        params["packageName"] = package_name
+    if package_id:
+        params["packageId"] = package_id
+    return _client.call("reload_package", params, timeout=timeout_seconds + 5)
+
+
+@mcp.tool()
 def fgui_create_movieclip(
     package_name: str,
     movieclip_name: str,
@@ -853,9 +921,9 @@ def fgui_set_loader3d(object_id: str | None = None, object_path: str | None = No
 
 @mcp.tool()
 def fgui_fix_spine_anchor(url: str | None = None, package_name: str | None = None, item_name: str | None = None, item_path: str | None = None) -> dict[str, Any]:
-    """按 SpineFixer 修复包内 Spine 4.2 .skel 的尺寸、锚点和 pma=false，并保存所属包。
+    """独立内置算法重算并修复包内 Spine（4.0~4.2 .skel 或 .json）的包围盒尺寸、锚点和 pma=false，并保存所属包。
 
-    导入完成后可独立调用。包元数据写入不受组件 save 控制，也不能由文档 undo/discard 回滚。
+    不依赖外部 SpineFixer 插件；导入完成后可独立调用。包元数据写入不受组件 save 控制，也不能由文档 undo/discard 回滚。
     """
     return _client.call("fix_spine_anchor", _resource_target(url, package_name, item_name, item_path))
 

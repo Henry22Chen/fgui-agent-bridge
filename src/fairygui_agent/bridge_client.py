@@ -90,6 +90,8 @@ RESOURCE_MOVE_CAPABILITIES = frozenset({"move_resource"})
 PACKAGE_CREATE_CAPABILITIES = frozenset({"create_package"})
 RESOURCE_COPY_CAPABILITIES = frozenset({"copy_resource"})
 ROOT_CUSTOM_DATA_FIELDS = frozenset({"customData", "remark"})
+SPINE_IMPORT_CAPABILITIES = frozenset({"import_spine"})
+PACKAGE_RELOAD_CAPABILITIES = frozenset({"reload_package"})
 
 
 class BridgeError(RuntimeError):
@@ -263,6 +265,12 @@ class BridgeClient:
         if action == "apply_batch" and isinstance((params or {}).get("operations"), list):
             requested.update(op.get("action") for op in params["operations"] if isinstance(op, dict) and isinstance(op.get("action"), str))
         list_operations = (params or {}).get("operations", []) if action == "apply_batch" else [{"action": action, "params": params or {}}]
+        missing = (requested & SPINE_IMPORT_CAPABILITIES) - set(status.get("capabilities", []))
+        if missing:
+            raise BridgeError(f"FairyGUI Agent Bridge 缺少 Spine 导入能力：{', '.join(sorted(missing))}，请同步并重新加载 0.21.5 或更高版本插件。")
+        missing = (requested & PACKAGE_RELOAD_CAPABILITIES) - set(status.get("capabilities", []))
+        if missing:
+            raise BridgeError(f"FairyGUI Agent Bridge 缺少包重载刷新能力：{', '.join(sorted(missing))}，请同步并重新加载 0.21.5 或更高版本插件。")
         missing = (requested & RESOURCE_COPY_CAPABILITIES) - set(status.get("capabilities", []))
         if missing:
             raise BridgeError(f"FairyGUI Agent Bridge 缺少资源克隆能力：{', '.join(sorted(missing))}，请同步并重新加载 0.21.4 或更高版本插件。")

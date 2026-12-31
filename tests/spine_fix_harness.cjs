@@ -10,9 +10,9 @@ function setup(){
     bytes=header();saves=0;changed=0;disposed=0;mode='normal';
     asset={anchorX:0,anchorY:0,pma:true};
     item={id:'s',type:'spine',file:'/pkg/s.skel',width:1,height:1,GetAsset:()=>asset,GetURL:()=> 'ui://pkgs',SetChanged:()=>changed++};
-    let disk={};item.owner={basePath:'/pkg',Save(){saves++;if(mode==='save-fail')throw Error('disk full');if(mode!=='stale')disk={width:item.width,height:item.height,anchor:`${asset.anchorX},${asset.anchorY}`,pma:String(asset.pma),id:'s'};}};
+    let disk={};item.owner={basePath:'/pkg',SetChanged(){},Save(){saves++;if(mode==='save-fail')throw Error('disk full');if(mode!=='stale')disk={width:item.width,height:item.height,anchor:`${asset.anchorX},${asset.anchorY}`,pma:String(asset.pma),id:'s'};}};
     class XML{GetNode(){return {elements:{Count:1,get_Item:()=>({name:'spine',GetAttribute:key=>disk[key]??null})}};}}
-    const app={project:{GetItemByURL:()=>item}};
+    const app={project:{GetItemByURL:()=>item,SetChanged(){}}};
     const File={OpenRead(){let i=0;return {ReadByte:()=>i<bytes.length?bytes[i++]:-1,Dispose:()=>disposed++};},ReadAllText:()=>'<mock package.xml/>'};
     ctx=vm.createContext({exports:{},require:()=>({}),console,CS:{FairyEditor:{App:app,FPackageItemType:{SPINE:'spine'}},FairyGUI:{Utils:{XML}},UnityEngine:{Application:{runInBackground:false}},System:{IO:{File,Directory:{},Path:{Combine:(a,b)=>b.startsWith('/')?b:a+'/'+b,GetFullPath:p=>p,GetExtension:p=>path.extname(p)},FileInfo:{},SearchOption:{}}}}});
     vm.runInContext(code,ctx);return app;
@@ -33,17 +33,34 @@ test('negative anchors truncate toward zero as the native SpineFixer assignment 
     assert.equal(asset.anchorX,Math.trunc(r.bounds.calculatedAnchorX));assert.equal(asset.anchorY,Math.trunc(r.bounds.calculatedAnchorY));
     assert.ok(asset.anchorX<0&&asset.anchorY<0);
 });
-test('unsupported version rejected before resource writes',()=>{
-    bytes=header({version:'4.1.24'});assert.throws(()=>ctx.fixSpineResource(item),e=>e.code==='unsupported_spine_version');assert.equal(changed,0);assert.equal(saves,0);
+test('Spine 4.0 and 4.1 binary versions are supported; 3.8 is rejected before writes',()=>{
+    bytes=header({version:'4.0.64'});let r=ctx.fixSpineResource(item);assert.equal(r.persisted,true);assert.equal(r.bounds.version,'4.0.64');
+    bytes=header({version:'4.1.24'});r=ctx.fixSpineResource(item);assert.equal(r.persisted,true);assert.equal(r.bounds.version,'4.1.24');
+    setup();
+    bytes=header({version:'3.8.99'});assert.throws(()=>ctx.fixSpineResource(item),e=>e.code==='unsupported_spine_version');assert.equal(changed,0);assert.equal(saves,0);
 });
 test('truncation zero negative nonfinite and excessive bounds rejected',()=>{
     for(const bad of [bytes.subarray(0,12),header({width:0}),header({height:-1}),header({x:Infinity}),header({width:NaN}),header({width:0.1}),header({width:1e12})]){
         bytes=bad;assert.throws(()=>ctx.fixSpineResource(item),e=>e.code==='invalid_spine_bounds');
     }assert.equal(saves,0);assert.equal(changed,0);
 });
-test('resource type and extension validated',()=>{
+test('resource type and extension validated; json spine supported',()=>{
     item.type='image';assert.throws(()=>ctx.fixSpineResource(item),e=>e.code==='unsupported_resource_type');
-    item.type='spine';item.file='/pkg/s.json';assert.throws(()=>ctx.fixSpineResource(item),e=>e.code==='unsupported_spine_format');assert.equal(saves,0);
+    item.type='spine';item.file='/pkg/s.txt';assert.throws(()=>ctx.fixSpineResource(item),e=>e.code==='unsupported_spine_format');assert.equal(saves,0);
+    item.file='/pkg/s.json';
+    const origReadAllText=ctx.CS.System.IO.File.ReadAllText;
+    ctx.CS.System.IO.File.ReadAllText=(p)=>p.endsWith('.json')?JSON.stringify({skeleton:{spine:'4.2.43',x:-12.25,y:-18.75,width:40.4,height:50.6}}):origReadAllText(p);
+    const r=ctx.fixSpineResource(item);
+    assert.equal(r.format,'json');assert.equal(item.width,40);assert.equal(item.height,51);
+    assert.equal(asset.anchorX,Math.trunc(40*(12.25/40.4)));assert.equal(asset.anchorY,Math.trunc(51*(1-18.75/50.6)));
+    assert.equal(asset.pma,false);assert.equal(r.persisted,true);assert.equal(saves,1);
+    ctx.CS.System.IO.File.ReadAllText=(p)=>p.endsWith('.json')?JSON.stringify({skeleton:{spine:'4.2.43'}}):origReadAllText(p);
+    assert.throws(()=>ctx.fixSpineResource(item),e=>e.code==='invalid_spine_bounds');
+});
+test('save=false updates memory without saving package',()=>{
+    const r=ctx.fixSpineResource(item,{save:false});
+    assert.equal(r.saved,false);assert.equal(r.persisted,false);assert.equal(saves,0);
+    assert.equal(item.width,40);assert.equal(item.height,51);assert.equal(asset.pma,false);
 });
 test('save failure never claims persistence and retry does save again',()=>{
     mode='save-fail';assert.throws(()=>ctx.fixSpineResource(item),e=>e.code==='persistence_failed'&&e.details.diskState==='unknown');

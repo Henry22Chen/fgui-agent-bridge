@@ -11,7 +11,7 @@ const App = FairyEditor.App;
 const previousRunInBackground = UnityEngine.Application.runInBackground;
 UnityEngine.Application.runInBackground = true;
 
-const BRIDGE_VERSION = "0.21.4";
+const BRIDGE_VERSION = "0.21.5";
 const PROTOCOL_VERSION = "2.0";
 const POLL_INTERVAL_FRAMES = 6;
 const STATUS_MIN_INTERVAL_MS = 1000;
@@ -126,11 +126,27 @@ function boundedSpineLoad(asset: any, valid: () => boolean): Promise<void> {
 const LOADER3D_KEYS = ["url", "animationName", "skinName", "playing", "loop", "frame"];
 
 /**
- * 复用 SpineFixer 的 Spine 4.2 二进制头部布局与锚点算法。
+ * 独立内置 Spine 包围盒与锚点算法（不依赖外部插件）：
+ * 支持 Spine 4.0~4.2 二进制 `.skel`（头部为 lowHash/highHash 两个 int32 + varint version + 4 个 float32）
+ * 以及 Spine `.json`（读取 `skeleton.x/y/width/height`）。
  * 版本、有限值及正尺寸必须先通过校验；空包围盒不能拿任意默认尺寸代替。
  */
+function computeSpineCorrectedBounds(version: string, x: number, y: number, width: number, height: number): any {
+    const w = Math.round(width), h = Math.round(height);
+    if (![x, y, width, height].every(Number.isFinite) || w <= 0 || h <= 0 || w > 2147483647 || h > 2147483647)
+        throw new Error("Spine 包围盒必须是有限值且取整后尺寸为正整数");
+    // 保持先取整尺寸再乘 pivot 的计算口径；不要简化成 -x、height+y，否则小数尺寸会改变结果。
+    const calculatedAnchorX = w * (-x / width), calculatedAnchorY = h * (1 + y / height);
+    // Editor 6.1.4 的宿主赋值将正负小数都向零截断（Puerts int 字段语义）。
+    // 显式做相同转换，才能与 Editor 实际落盘结果一致，而非按公式小数误报失败。
+    const anchorX = Math.trunc(calculatedAnchorX), anchorY = Math.trunc(calculatedAnchorY);
+    if (![anchorX, anchorY].every(value => Number.isFinite(value) && value >= -2147483648 && value <= 2147483647))
+        throw new Error("Spine 锚点超出 Editor 整数范围");
+    return { version, x, y, width, height, calculatedAnchorX, calculatedAnchorY, corrected: { width: w, height: h, anchorX, anchorY, pma: false } };
+}
+
 function parseSpineBounds(bytes: Uint8Array): any {
-    let pos = 8; // 4.2 hash 是两个裸 int32，不是长度前缀字符串。
+    let pos = 8; // Spine 4.0~4.2 hash 是两个裸 int32，不是长度前缀字符串。
     const readByte = (): number => {
         if (pos >= bytes.length) throw new Error("Spine 文件头截断");
         return bytes[pos++];
@@ -145,50 +161,85 @@ function parseSpineBounds(bytes: Uint8Array): any {
     if (length < 2 || length > 128 || pos + length - 1 + 16 > bytes.length) throw new Error("Spine 版本或包围盒数据不完整");
     let version = "";
     for (let i = 0; i < length - 1; i++) version += String.fromCharCode(readByte());
-    if (!/^4\.2\.\d+$/.test(version)) verificationError("unsupported_spine_version", "修复器当前仅支持 Spine 4.2 二进制资源", { version });
+    if (!/^4\.[0-2]\.\d+(?:[-+._a-zA-Z0-9]+)?$/.test(version))
+        verificationError("unsupported_spine_version", "二进制 Spine 修复当前支持 4.0~4.2 版本", { version });
     const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     const x = view.getFloat32(pos, false), y = view.getFloat32(pos + 4, false);
     const width = view.getFloat32(pos + 8, false), height = view.getFloat32(pos + 12, false);
-    const w = Math.round(width), h = Math.round(height);
-    if (![x, y, width, height].every(Number.isFinite) || w <= 0 || h <= 0 || w > 2147483647 || h > 2147483647)
-        throw new Error("Spine 包围盒必须是有限值且取整后尺寸为正整数");
-    // 保持原插件的先取整尺寸再乘 pivot；不要简化成 -x、height+y，否则小数尺寸会改变结果。
-    const calculatedAnchorX = w * (-x / width), calculatedAnchorY = h * (1 + y / height);
-    // Editor 6.1.4 的宿主赋值将正负小数都向零截断（Puerts int 字段语义）。
-    // 显式做相同转换，才能与原 SpineFixer 实际落盘结果一致，而非按公式小数误报失败。
-    const anchorX = Math.trunc(calculatedAnchorX), anchorY = Math.trunc(calculatedAnchorY);
-    if (![anchorX, anchorY].every(value => Number.isFinite(value) && value >= -2147483648 && value <= 2147483647))
-        throw new Error("Spine 锚点超出 Editor 整数范围");
-    return { version, x, y, width, height, calculatedAnchorX, calculatedAnchorY, corrected: { width: w, height: h, anchorX, anchorY, pma: false } };
+    return computeSpineCorrectedBounds(version, x, y, width, height);
+}
+
+function parseSpineJsonBounds(text: string): any {
+    let parsed: any;
+    try { parsed = JSON.parse(text); }
+    catch (error) { throw new Error(`Spine JSON 解析失败：${String(error)}`); }
+    const skeleton = parsed && typeof parsed === "object" ? parsed.skeleton : null;
+    if (!skeleton || typeof skeleton !== "object")
+        throw new Error("Spine JSON 缺少 skeleton 节点");
+    const version = skeleton.spine !== undefined && skeleton.spine !== null ? String(skeleton.spine).trim() : "";
+    const x = Number(skeleton.x), y = Number(skeleton.y);
+    const width = Number(skeleton.width), height = Number(skeleton.height);
+    if (skeleton.x === undefined || skeleton.y === undefined || skeleton.width === undefined || skeleton.height === undefined)
+        throw new Error("Spine JSON 的 skeleton 节点缺少 x/y/width/height 包围盒字段");
+    return computeSpineCorrectedBounds(version, x, y, width, height);
 }
 
 function spineMetadata(item: any, asset: any): any {
     return { width: item.width, height: item.height, anchorX: asset.anchorX, anchorY: asset.anchorY, pma: asset.pma };
 }
 
-/** 独立资源写操作：保存整个所属包的元数据，不受组件 save=false 控制，不支持文档 undo。 */
-function fixSpineResource(item: any): any {
+function verifySpinePersistedInPackageXml(item: any, expectedMeta?: any): { file: string, node: any, persisted: any } {
+    const file = IOPath.Combine(item.owner.basePath, "package.xml");
+    const xml = new (CS as any).FairyGUI.Utils.XML(String(IOFile.ReadAllText(file)));
+    const resources = xml.GetNode("resources");
+    let node: any = null;
+    if (resources) for (let i = 0; i < resources.elements.Count; i++) {
+        const candidate = resources.elements.get_Item(i);
+        if (String(candidate.GetAttribute("id")) === String(item.id)) node = candidate;
+    }
+    if (!node || String(node.name) !== "spine") throw new Error("package.xml 未找到 Spine 资源");
+    const anchor = String(node.GetAttribute("anchor") || "0,0").split(",").map(Number);
+    const persisted = {
+        width: Number(node.GetAttribute("width")),
+        height: Number(node.GetAttribute("height")),
+        anchorX: anchor[0],
+        anchorY: anchor[1],
+        pma: String(node.GetAttribute("pma")) !== "false"
+    };
+    if (expectedMeta && !Object.keys(expectedMeta).every(key => persisted[key] === expectedMeta[key]))
+        throw new Error("package.xml 的 Spine 修复值与预期不一致");
+    return { file, node, persisted };
+}
+
+/** 独立资源写操作：默认保存整个所属包的元数据，不受组件 save=false 控制，不支持文档 undo。 */
+function fixSpineResource(item: any, options?: { save?: boolean }): any {
     if (!item || item.type !== FairyEditor.FPackageItemType.SPINE)
         verificationError("unsupported_resource_type", "仅能修复包内 Spine 资源", {});
     const sourceFile = item.file ? IOPath.GetFullPath(IOPath.Combine(item.owner.basePath, item.file)) : "";
-    if (!sourceFile || String(IOPath.GetExtension(sourceFile)).toLowerCase() !== ".skel")
-        verificationError("unsupported_spine_format", "修复器需要 Spine 4.2 .skel 文件", {});
+    const ext = sourceFile ? String(IOPath.GetExtension(sourceFile)).toLowerCase() : "";
+    if (!sourceFile || (ext !== ".skel" && ext !== ".json"))
+        verificationError("unsupported_spine_format", "修复器需要 Spine .skel（4.0~4.2）或 .json 文件", { sourceFile, ext });
+    const shouldSave = !options || options.save !== false;
     let bounds: any;
     try {
-        // 只读取固定大小头部，避免大型动画文件在 Puerts 中逐字节复制。
-        const stream = IOFile.OpenRead(sourceFile);
-        const header = new Uint8Array(512);
-        let count = 0;
-        try {
-            while (count < header.length) {
-                const value = stream.ReadByte();
-                if (value < 0) break;
-                header[count++] = value;
-            }
-        } finally { stream.Dispose(); }
-        bounds = parseSpineBounds(header.subarray(0, count));
+        if (ext === ".json") {
+            bounds = parseSpineJsonBounds(String(IOFile.ReadAllText(sourceFile)));
+        } else {
+            // 只读取固定大小头部，避免大型动画文件在 Puerts 中逐字节复制。
+            const stream = IOFile.OpenRead(sourceFile);
+            const header = new Uint8Array(512);
+            let count = 0;
+            try {
+                while (count < header.length) {
+                    const value = stream.ReadByte();
+                    if (value < 0) break;
+                    header[count++] = value;
+                }
+            } finally { stream.Dispose(); }
+            bounds = parseSpineBounds(header.subarray(0, count));
+        }
     } catch (error) {
-        if (error.code) throw error;
+        if (error && error.code) throw error;
         verificationError("invalid_spine_bounds", String(error), { sourceFile });
     }
     const asset = item.GetAsset();
@@ -209,26 +260,48 @@ function fixSpineResource(item: any): any {
             item.SetChanged();
         }
         if (!equal(spineMetadata(item, asset))) throw new Error("Editor 未接受 Spine 修复值");
+        if (!shouldSave) {
+            markPackageChanged(item.owner);
+            return {
+                resourceURL: item.GetURL(),
+                format: ext === ".json" ? "json" : "binary",
+                before,
+                after: spineMetadata(item, asset),
+                bounds,
+                changed,
+                saved: false,
+                persisted: false,
+                diskWrite: false,
+                file: IOPath.Combine(item.owner.basePath, "package.xml"),
+                note: "独立内置 Spine 包围盒与锚点重算：已更新内存尺寸、锚点与 pma=false；未保存所属包。"
+            };
+        }
         // 即使内存已经正确，也需保存并回读，不能把一次失败保存后的重试当作持久化成功。
         item.owner.Save();
-        const file = IOPath.Combine(item.owner.basePath, "package.xml");
-        const xml = new (CS as any).FairyGUI.Utils.XML(String(IOFile.ReadAllText(file)));
-        const resources = xml.GetNode("resources");
-        let node: any = null;
-        if (resources) for (let i = 0; i < resources.elements.Count; i++) {
-            const candidate = resources.elements.get_Item(i);
-            if (String(candidate.GetAttribute("id")) === String(item.id)) node = candidate;
-        }
-        if (!node || String(node.name) !== "spine") throw new Error("package.xml 未找到 Spine 资源");
-        const anchor = String(node.GetAttribute("anchor") || "0,0").split(",").map(Number);
-        const persisted = { width: Number(node.GetAttribute("width")), height: Number(node.GetAttribute("height")),
-            anchorX: anchor[0], anchorY: anchor[1], pma: String(node.GetAttribute("pma")) !== "false" };
-        if (!equal(persisted)) throw new Error("package.xml 的 Spine 修复值与预期不一致");
-        return { resourceURL: item.GetURL(), before, after: spineMetadata(item, asset), bounds, changed,
-            saved: true, persisted: true, diskWrite: true, file, note: "沿用 SpineFixer：修改包尺寸、锚点及 pma=false；已保存所属包，不受组件 save 控制。" };
+        const verified = verifySpinePersistedInPackageXml(item, expected);
+        return {
+            resourceURL: item.GetURL(),
+            format: ext === ".json" ? "json" : "binary",
+            before,
+            after: spineMetadata(item, asset),
+            bounds,
+            changed,
+            saved: true,
+            persisted: true,
+            diskWrite: true,
+            file: verified.file,
+            note: "独立内置 Spine 包围盒与锚点重算：修改包尺寸、锚点及 pma=false；已保存所属包，不受组件 save 控制。"
+        };
     } catch (error) {
-        verificationError("persistence_failed", String(error), { scope: "spine_resource", before, after: spineMetadata(item, asset),
-            sourceFile, mutationMayHaveOccurred: changed, diskState: "unknown", rollbackAttempted: false });
+        verificationError("persistence_failed", String(error), {
+            scope: "spine_resource",
+            before,
+            after: spineMetadata(item, asset),
+            sourceFile,
+            mutationMayHaveOccurred: changed,
+            diskState: "unknown",
+            rollbackAttempted: false
+        });
     }
 }
 
@@ -1613,6 +1686,9 @@ function writeStatus(): void {
             "import_font",
             "create_button",
             "import_sound",
+            "import_spine",
+            "reload_package",
+            "spine_bounds_json_4x",
             "create_movieclip",
             "get_movieclip",
             "update_movieclip",
@@ -4890,6 +4966,731 @@ async function importSound(params: any): Promise<any> {
     return { operation: "imported", requestedName, actualName: item.name, sourcePath, folderPath, item: describeItem(item), packageModified: true, requiresSave: true, diskWrite: true };
 }
 
+function parseSpineSkeletonFileName(filePath: string): { baseName: string, format: "binary" | "json", targetExt: string } | null {
+    const fileName = String(IOPath.GetFileName(filePath) || "");
+    const lower = fileName.toLowerCase();
+    if (lower.endsWith(".skel.bytes")) {
+        const base = fileName.substring(0, fileName.length - ".skel.bytes".length);
+        return base ? { baseName: base, format: "binary", targetExt: ".skel" } : null;
+    }
+    if (lower.endsWith(".skel")) {
+        const base = fileName.substring(0, fileName.length - ".skel".length);
+        return base ? { baseName: base, format: "binary", targetExt: ".skel" } : null;
+    }
+    if (lower.endsWith(".json")) {
+        const base = fileName.substring(0, fileName.length - ".json".length);
+        return base ? { baseName: base, format: "json", targetExt: ".json" } : null;
+    }
+    return null;
+}
+
+function stripSpineExtension(name: string): string {
+    const trimmed = String(name || "").trim();
+    const lower = trimmed.toLowerCase();
+    if (lower.endsWith(".skel.bytes")) return trimmed.substring(0, trimmed.length - ".skel.bytes".length);
+    if (lower.endsWith(".skel")) return trimmed.substring(0, trimmed.length - ".skel".length);
+    if (lower.endsWith(".json")) return trimmed.substring(0, trimmed.length - ".json".length);
+    return trimmed;
+}
+
+function parseSpineAtlasPages(atlasText: string): { eol: string, lines: string[], pages: Array<{ lineIndex: number, fileName: string }> } {
+    const normalized = String(atlasText || "").replace(/^\uFEFF/, "");
+    const eol = normalized.indexOf("\r\n") >= 0 ? "\r\n" : "\n";
+    const lines = normalized.split(/\r?\n/);
+    const pages: Array<{ lineIndex: number, fileName: string }> = [];
+    let expectingPage = true;
+
+    for (let i = 0; i < lines.length; i++) {
+        const raw = lines[i];
+        const trimmed = raw.trim();
+        if (!trimmed) {
+            expectingPage = true;
+            continue;
+        }
+        if (expectingPage) {
+            // Spine atlas 每页首行是无冒号、无前导缩进的图片文件名，紧随其后为页级属性（如 size:/format:/filter:）。
+            if (raw.charAt(0) !== " " && raw.charAt(0) !== "\t" && trimmed.indexOf(":") < 0) {
+                pages.push({ lineIndex: i, fileName: trimmed });
+            }
+            expectingPage = false;
+        }
+    }
+    return { eol, lines, pages };
+}
+
+function rewriteSpineAtlasText(parsed: { eol: string, lines: string[], pages: Array<{ lineIndex: number, fileName: string }> }, targetPageNames: string[]): string {
+    const output = parsed.lines.slice();
+    for (let i = 0; i < parsed.pages.length; i++) {
+        output[parsed.pages[i].lineIndex] = targetPageNames[i];
+    }
+    return output.join(parsed.eol);
+}
+
+function findFolderItemByFileName(pkg: FairyEditor.FPackage, folder: FairyEditor.FPackageItem, fileName: string): FairyEditor.FPackageItem | null {
+    if (pkg && pkg.GetItemByFileName) {
+        const direct = pkg.GetItemByFileName(folder, fileName);
+        if (direct) return direct;
+    }
+    const expected = String(fileName || "").toLowerCase();
+    if (folder && folder.children) {
+        for (let i = 0; i < folder.children.Count; i++) {
+            const child = folder.children.get_Item(i);
+            const candidate = String(child.fileName || child.name || "").toLowerCase();
+            if (candidate === expected) return child;
+        }
+    }
+    return null;
+}
+
+function findExistingSpineInFolder(pkg: FairyEditor.FPackage, folder: FairyEditor.FPackageItem, baseName: string): FairyEditor.FPackageItem | null {
+    const candidates = [`${baseName}.skel`, `${baseName}.skel.bytes`, `${baseName}.json`];
+    for (const fileName of candidates) {
+        const item = findFolderItemByFileName(pkg, folder, fileName);
+        if (item && item.type === FairyEditor.FPackageItemType.SPINE) return item;
+    }
+    return null;
+}
+
+function planSpineTargetFileNames(
+    baseName: string,
+    targetExt: string,
+    atlasPages: Array<{ lineIndex: number, fileName: string }>,
+    renamed: boolean
+): { skeletonFileName: string, atlasFileName: string, textureFileNames: string[] } {
+    const skeletonFileName = `${baseName}${targetExt}`;
+    const atlasFileName = `${baseName}.atlas.txt`;
+    const textureFileNames: string[] = [];
+    const used = new Set<string>();
+    for (let i = 0; i < atlasPages.length; i++) {
+        const original = String(IOPath.GetFileName(atlasPages[i].fileName) || atlasPages[i].fileName);
+        const ext = String(IOPath.GetExtension(original) || ".png");
+        let targetName = renamed ? (i === 0 ? `${baseName}${ext}` : `${baseName}_${i + 1}${ext}`) : original;
+        let suffix = i + 2;
+        while (used.has(targetName.toLowerCase())) {
+            targetName = `${baseName}_${suffix++}${ext}`;
+        }
+        used.add(targetName.toLowerCase());
+        textureFileNames.push(targetName);
+    }
+    return { skeletonFileName, atlasFileName, textureFileNames };
+}
+
+function findSpineImportConflicts(
+    pkg: FairyEditor.FPackage,
+    folder: FairyEditor.FPackageItem,
+    baseName: string,
+    planned: { skeletonFileName: string, atlasFileName: string, textureFileNames: string[] }
+): FairyEditor.FPackageItem[] {
+    const conflicts: FairyEditor.FPackageItem[] = [];
+    const addConflict = (item: any): void => {
+        if (item && conflicts.indexOf(item) < 0) conflicts.push(item);
+    };
+    const fileNames = [planned.skeletonFileName, planned.atlasFileName, `${baseName}.atlas`, ...planned.textureFileNames];
+    for (const fileName of fileNames) {
+        addConflict(findFolderItemByFileName(pkg, folder, fileName));
+    }
+    // 若同目录下已有非 Spine 的同名主资源（如组件/图片名与基础名冲突），也纳入冲突保护。
+    const byName = findItemInFolder(pkg, folder, baseName);
+    if (byName && byName.type !== FairyEditor.FPackageItemType.SPINE) {
+        addConflict(byName);
+    }
+    return conflicts;
+}
+
+function resolveSpineSourceBundle(params: any): {
+    sourceBaseName: string,
+    format: "binary" | "json",
+    targetExt: string,
+    skeletonPath: string,
+    atlasPath: string,
+    atlasParsed: { eol: string, lines: string[], pages: Array<{ lineIndex: number, fileName: string }> },
+    texturePaths: string[]
+} {
+    const rawSourcePath = String(params.sourcePath || "").trim();
+    if (!rawSourcePath || !IOPath.IsPathRooted(rawSourcePath))
+        throw new Error("sourcePath 必须是存在的绝对路径");
+    const skeletonPath = IOPath.GetFullPath(rawSourcePath);
+    if (!IOFile.Exists(skeletonPath))
+        throw new Error(`Spine 骨骼文件不存在：${skeletonPath}`);
+    const parsedName = parseSpineSkeletonFileName(skeletonPath);
+    if (!parsedName)
+        throw new Error(`sourcePath 仅支持 .skel、.skel.bytes 或 .json 格式的 Spine 骨骼文件：${skeletonPath}`);
+
+    const sourceDir = String(IOPath.GetDirectoryName(skeletonPath) || "");
+    let atlasPath = "";
+    if (params.atlasPath !== undefined && params.atlasPath !== null && String(params.atlasPath).trim() !== "") {
+        const rawAtlas = String(params.atlasPath).trim();
+        if (!IOPath.IsPathRooted(rawAtlas))
+            throw new Error("atlasPath 必须是绝对路径");
+        atlasPath = IOPath.GetFullPath(rawAtlas);
+        if (!IOFile.Exists(atlasPath))
+            throw new Error(`Spine 图集文件不存在：${atlasPath}`);
+    } else {
+        const primaryAtlas = IOPath.Combine(sourceDir, `${parsedName.baseName}.atlas.txt`);
+        const fallbackAtlas = IOPath.Combine(sourceDir, `${parsedName.baseName}.atlas`);
+        if (IOFile.Exists(primaryAtlas)) atlasPath = primaryAtlas;
+        else if (IOFile.Exists(fallbackAtlas)) atlasPath = fallbackAtlas;
+        else throw new Error(`未找到同名 Spine 图集文件：${primaryAtlas}（或 ${fallbackAtlas}）`);
+    }
+
+    const atlasText = String(IOFile.ReadAllText(atlasPath));
+    const atlasParsed = parseSpineAtlasPages(atlasText);
+    if (atlasParsed.pages.length === 0)
+        throw new Error(`无法从 Spine 图集文件解析纹理页文件名：${atlasPath}`);
+
+    const atlasDir = String(IOPath.GetDirectoryName(atlasPath) || sourceDir);
+    let texturePaths: string[] = [];
+    if (params.texturePaths !== undefined && params.texturePaths !== null) {
+        if (!Array.isArray(params.texturePaths) || params.texturePaths.length === 0)
+            throw new Error("texturePaths 必须是非空的绝对图片路径数组");
+        const resolvedTextures: string[] = [];
+        for (let i = 0; i < params.texturePaths.length; i++) {
+            const rawTex = String(params.texturePaths[i] || "").trim();
+            if (!rawTex || !IOPath.IsPathRooted(rawTex))
+                throw new Error(`texturePaths[${i}] 必须是绝对路径`);
+            const fullTex = IOPath.GetFullPath(rawTex);
+            if (!IOFile.Exists(fullTex))
+                throw new Error(`Spine 纹理文件不存在：${fullTex}`);
+            resolvedTextures.push(fullTex);
+        }
+        if (resolvedTextures.length !== atlasParsed.pages.length)
+            throw new Error(`texturePaths 数量（${resolvedTextures.length}）与图集声明页数（${atlasParsed.pages.length}）不一致`);
+        // 优先按文件名对齐 atlas 中声明的页顺序，避免调用方传参顺序与 atlas 页序不一致。
+        const byLowerName: { [name: string]: string } = Object.create(null);
+        for (const texPath of resolvedTextures) {
+            byLowerName[String(IOPath.GetFileName(texPath)).toLowerCase()] = texPath;
+        }
+        const matchedAllByName = atlasParsed.pages.every(page => Boolean(byLowerName[String(IOPath.GetFileName(page.fileName)).toLowerCase()]));
+        texturePaths = matchedAllByName
+            ? atlasParsed.pages.map(page => byLowerName[String(IOPath.GetFileName(page.fileName)).toLowerCase()])
+            : resolvedTextures;
+    } else {
+        const missing: string[] = [];
+        for (const page of atlasParsed.pages) {
+            const pageFileName = String(IOPath.GetFileName(page.fileName) || page.fileName);
+            const candidate = IOPath.Combine(atlasDir, pageFileName);
+            if (!IOFile.Exists(candidate)) missing.push(pageFileName);
+            else texturePaths.push(candidate);
+        }
+        if (missing.length > 0)
+            throw new Error(`Spine 资源不完整，缺少图集声明的纹理文件：${missing.join(", ")}`);
+    }
+
+    return {
+        sourceBaseName: parsedName.baseName,
+        format: parsedName.format,
+        targetExt: parsedName.targetExt,
+        skeletonPath,
+        atlasPath,
+        atlasParsed,
+        texturePaths
+    };
+}
+
+function awaitProjectRefresh(timeoutMs: number): Promise<{ completed: boolean, mode: string, reloadedPackages: string[], elapsedMs: number }> {
+    return new Promise((resolve, reject) => {
+        const started = Date.now();
+        const deadline = started + timeoutMs;
+        const events = (FairyEditor as any).EditorEvents;
+        const hasEventApi = Boolean(App && typeof App.On === "function" && typeof App.Off === "function" && events && events.ProjectRefreshEnd);
+        let done = false;
+        let sawStart = false;
+        let sawEnd = false;
+        const reloadedPackages: string[] = [];
+
+        const finish = (mode: string, error?: any): void => {
+            if (done) return;
+            done = true;
+            const idx = spineWaits.indexOf(wait);
+            if (idx >= 0) spineWaits.splice(idx, 1);
+            if (hasEventApi) {
+                try {
+                    if (events.ProjectRefreshStart) App.Off(events.ProjectRefreshStart, onStart);
+                    App.Off(events.ProjectRefreshEnd, onEnd);
+                    if (events.PackageReloaded) App.Off(events.PackageReloaded, onPackageReloaded);
+                } catch (_) { /* 忽略宿主取消订阅差异 */ }
+            }
+            if (error) reject(error);
+            else resolve({ completed: true, mode, reloadedPackages, elapsedMs: Date.now() - started });
+        };
+
+        const onStart = (): void => {
+            if (!done) sawStart = true;
+        };
+        const onPackageReloaded = (context?: any): void => {
+            if (done) return;
+            const data = context && context.data ? context.data : context;
+            const pkgName = data && data.name ? String(data.name) : "";
+            if (pkgName && reloadedPackages.indexOf(pkgName) < 0) reloadedPackages.push(pkgName);
+        };
+        const onEnd = (): void => {
+            if (done) return;
+            sawEnd = true;
+            finish(sawStart ? "async_event" : "sync_event");
+        };
+
+        const wait = {
+            reject: (error: any) => finish("aborted", error),
+            check: () => {
+                if (done) return;
+                const elapsed = Date.now() - started;
+                if (sawEnd) {
+                    finish("async_event");
+                    return;
+                }
+                // 未触发 ProjectRefreshStart 时短暂等待 150ms 兜底（兼容同步完成或无变更无事件场景）。
+                if (!sawStart && elapsed >= 150) {
+                    finish("direct");
+                    return;
+                }
+                if (Date.now() >= deadline) {
+                    finish("timeout", new Error(`刷新工程超时（超过 ${timeoutMs}ms 未收到 ProjectRefreshEnd）`));
+                }
+            }
+        };
+
+        if (hasEventApi) {
+            if (events.ProjectRefreshStart) App.On(events.ProjectRefreshStart, onStart);
+            App.On(events.ProjectRefreshEnd, onEnd);
+            if (events.PackageReloaded) App.On(events.PackageReloaded, onPackageReloaded);
+        }
+
+        try {
+            App.RefreshProject();
+        } catch (error) {
+            finish("error", error);
+            return;
+        }
+
+        if (done || sawEnd) {
+            finish("sync_event");
+            return;
+        }
+        if (!hasEventApi) {
+            finish("direct");
+            return;
+        }
+        spineWaits.push(wait);
+    });
+}
+
+async function importSpine(params: any): Promise<any> {
+    assertKnownKeys(params, [
+        "packageId", "packageName", "sourcePath", "atlasPath", "texturePaths",
+        "folderPath", "createFolders", "resourceName", "conflictPolicy",
+        "exported", "fixSpine", "save"
+    ], "params");
+    for (const key of ["createFolders", "exported", "fixSpine", "save"]) {
+        if (params[key] !== undefined && typeof params[key] !== "boolean")
+            throw new Error(`${key} 必须是布尔值`);
+    }
+
+    const pkg = resolvePackage(params);
+    const bundle = resolveSpineSourceBundle(params);
+    const folderPath = normalizePackagePath(params.folderPath);
+    const folder = resolvePackageFolder(pkg, folderPath, params.createFolders !== false);
+    const policy = normalizeConflictPolicy(params.conflictPolicy);
+    const exported = params.exported !== false;
+    const fixSpine = params.fixSpine !== false;
+    const save = params.save !== false;
+
+    const rawRequested = params.resourceName !== undefined && params.resourceName !== null && String(params.resourceName).trim() !== ""
+        ? stripSpineExtension(String(params.resourceName).trim())
+        : bundle.sourceBaseName;
+    const requestedName = validateResourceName(rawRequested, "resourceName");
+
+    let actualName = requestedName;
+    let renamed = actualName.toLowerCase() !== bundle.sourceBaseName.toLowerCase();
+    let planned = planSpineTargetFileNames(actualName, bundle.targetExt, bundle.atlasParsed.pages, renamed);
+    let conflicts = findSpineImportConflicts(pkg, folder, actualName, planned);
+    let existingSpine = findExistingSpineInFolder(pkg, folder, actualName);
+
+    if (conflicts.length > 0 && policy === "error") {
+        const names = conflicts.map(c => String(c.fileName || c.name)).join(", ");
+        verificationError("resource_conflict", `目标目录已存在同名资源：${names}`, {
+            folderPath,
+            conflicts: conflicts.map(c => String(c.fileName || c.name))
+        });
+    }
+
+    if (conflicts.length > 0 && policy === "auto_rename") {
+        let resolved = false;
+        for (let index = 1; index <= 9999; index++) {
+            const candidate = `${requestedName}_${index}`;
+            const candidatePlanned = planSpineTargetFileNames(candidate, bundle.targetExt, bundle.atlasParsed.pages, true);
+            if (findSpineImportConflicts(pkg, folder, candidate, candidatePlanned).length === 0) {
+                actualName = candidate;
+                renamed = true;
+                planned = candidatePlanned;
+                conflicts = [];
+                existingSpine = null;
+                resolved = true;
+                break;
+            }
+        }
+        if (!resolved)
+            throw new Error(`无法为 Spine 资源生成唯一名称：${requestedName}`);
+    }
+
+    const tempDirectory = IOPath.Combine(IOPath.GetTempPath(), `fgui-agent-spine-${IOPath.GetRandomFileName()}`);
+    const cleanupTemp = (): void => {
+        try {
+            if (IODirectory.Exists(tempDirectory)) IODirectory.Delete(tempDirectory, true);
+        } catch (_) { /* 清理临时目录失败不影响主结果 */ }
+    };
+
+    try {
+        // 准备隔离临时目录，防止 FairyGUI 导入器扫描源目录内其他动画的 PNG/atlas，并在改名时同步重写 atlas 页名。
+        IODirectory.CreateDirectory(tempDirectory);
+        const preparedSkeleton = IOPath.Combine(tempDirectory, planned.skeletonFileName);
+        const preparedAtlas = IOPath.Combine(tempDirectory, planned.atlasFileName);
+        const preparedTextures = planned.textureFileNames.map(name => IOPath.Combine(tempDirectory, name));
+
+        IOFile.Copy(bundle.skeletonPath, preparedSkeleton, true);
+        if (renamed) {
+            const rewrittenAtlas = rewriteSpineAtlasText(bundle.atlasParsed, planned.textureFileNames);
+            IOFile.WriteAllText(preparedAtlas, rewrittenAtlas);
+        } else {
+            IOFile.Copy(bundle.atlasPath, preparedAtlas, true);
+        }
+        for (let i = 0; i < bundle.texturePaths.length; i++) {
+            IOFile.Copy(bundle.texturePaths[i], preparedTextures[i], true);
+        }
+
+        if (conflicts.length > 0 && policy === "replace") {
+            if (App.docView && App.docView.HasUnsavedDocuments && App.docView.HasUnsavedDocuments()) {
+                verificationError("document_dirty", "覆盖更新 Spine 资源前请先保存或放弃已修改的打开文档", {});
+            }
+            if (!existingSpine) {
+                const names = conflicts.map(c => String(c.fileName || c.name)).join(", ");
+                verificationError("resource_conflict", `同名资源不是已导入的 Spine 主资源，无法安全覆盖：${names}`, {
+                    folderPath,
+                    conflicts: conflicts.map(c => String(c.fileName || c.name))
+                });
+            }
+            const existingFileName = String(existingSpine.fileName || existingSpine.name || "");
+            const existingParsed = parseSpineSkeletonFileName(existingFileName);
+            if (!existingParsed)
+                throw new Error(`无法识别目标 Spine 骨骼文件格式：${existingFileName}`);
+            if (existingParsed.format !== bundle.format)
+                verificationError("incompatible_spine_format", "二进制骨骼（.skel）与 JSON 骨骼（.json）不能互相覆盖", {
+                    existingFormat: existingParsed.format,
+                    sourceFormat: bundle.format
+                });
+
+            const existingAtlas = findFolderItemByFileName(pkg, folder, `${existingParsed.baseName}.atlas.txt`)
+                || findFolderItemByFileName(pkg, folder, `${existingParsed.baseName}.atlas`);
+            if (!existingSpine.file || !existingAtlas || !existingAtlas.file)
+                throw new Error(`目标 Spine 资源缺少关联图集文件（${existingParsed.baseName}.atlas.txt / .atlas）或内部文件路径`);
+
+            // 原路径覆盖骨骼与图集，绕过 UpdateResource 重命名同名依赖的缺陷，保留原 itemId、URL 与外部引用。
+            const targetSkeletonDisk = IOPath.Combine(pkg.basePath, existingSpine.file);
+            const targetAtlasDisk = IOPath.Combine(pkg.basePath, existingAtlas.file);
+            IOFile.Copy(preparedSkeleton, targetSkeletonDisk, true);
+            IOFile.Copy(preparedAtlas, targetAtlasDisk, true);
+
+            const touchedItems: any[] = [existingSpine, existingAtlas];
+            const relatedItems: any[] = [describeItem(existingAtlas)];
+            for (let i = 0; i < planned.textureFileNames.length; i++) {
+                const texFileName = planned.textureFileNames[i];
+                const existingTex = findFolderItemByFileName(pkg, folder, texFileName);
+                if (existingTex && existingTex.file) {
+                    IOFile.Copy(preparedTextures[i], IOPath.Combine(pkg.basePath, existingTex.file), true);
+                    touchedItems.push(existingTex);
+                    relatedItems.push(describeItem(existingTex));
+                } else {
+                    const importedTex = await puerts.$promise(pkg.ImportResource(preparedTextures[i], folderPath, texFileName));
+                    if (!importedTex)
+                        throw new Error(`覆盖 Spine 时导入新增纹理页失败：${texFileName}`);
+                    touchedItems.push(importedTex);
+                    relatedItems.push(describeItem(importedTex));
+                }
+            }
+
+            for (const touched of touchedItems) {
+                if (touched && typeof touched.UnloadAsset === "function") {
+                    try { touched.UnloadAsset(); } catch (_) { /* 忽略未加载资产 */ }
+                }
+            }
+
+            clearAgentHistory();
+            existingSpine.exported = exported;
+            existingSpine.SetChanged();
+
+            let spineFix: any = null;
+            if (fixSpine) {
+                spineFix = fixSpineResource(existingSpine, { save });
+            } else if (save) {
+                pkg.Save();
+                verifySpinePersistedInPackageXml(existingSpine);
+            } else {
+                markPackageChanged(pkg);
+            }
+
+            let refreshResult: any = null;
+            if (save) {
+                refreshResult = await awaitProjectRefresh(8000);
+            }
+
+            return {
+                operation: "replaced",
+                requestedName,
+                actualName: String(existingSpine.name),
+                autoRenamed: false,
+                format: bundle.format,
+                sourcePath: bundle.skeletonPath,
+                atlasPath: bundle.atlasPath,
+                texturePaths: bundle.texturePaths,
+                folderPath,
+                item: describeItem(existingSpine),
+                relatedItems,
+                spineFix,
+                refreshed: Boolean(refreshResult && refreshResult.completed),
+                refreshMode: refreshResult ? refreshResult.mode : null,
+                saved: save,
+                persisted: save,
+                packageModified: !save,
+                requiresSave: !save,
+                diskWrite: true,
+                undoable: false
+            };
+        }
+
+        // 全新导入（含 auto_rename 或 replace 下目标尚不存在）
+        const item = await puerts.$promise(pkg.ImportResource(preparedSkeleton, folderPath, planned.skeletonFileName));
+        if (!item || item.type !== FairyEditor.FPackageItemType.SPINE)
+            throw new Error(`导入 Spine 资源失败：${bundle.skeletonPath}`);
+
+        clearAgentHistory();
+        item.exported = exported;
+        item.SetChanged();
+
+        const relatedItems: any[] = [];
+        const importedAtlas = findFolderItemByFileName(pkg, folder, planned.atlasFileName)
+            || findFolderItemByFileName(pkg, folder, `${actualName}.atlas`);
+        if (importedAtlas) relatedItems.push(describeItem(importedAtlas));
+        for (const texName of planned.textureFileNames) {
+            const importedTex = findFolderItemByFileName(pkg, folder, texName);
+            if (importedTex) relatedItems.push(describeItem(importedTex));
+        }
+
+        let spineFix: any = null;
+        if (fixSpine) {
+            spineFix = fixSpineResource(item, { save });
+        } else if (save) {
+            pkg.Save();
+            verifySpinePersistedInPackageXml(item);
+        } else {
+            markPackageChanged(pkg);
+        }
+
+        return {
+            operation: "imported",
+            requestedName,
+            actualName: String(item.name),
+            autoRenamed: String(item.name).toLowerCase() !== requestedName.toLowerCase(),
+            format: bundle.format,
+            sourcePath: bundle.skeletonPath,
+            atlasPath: bundle.atlasPath,
+            texturePaths: bundle.texturePaths,
+            folderPath,
+            item: describeItem(item),
+            relatedItems,
+            spineFix,
+            saved: save,
+            persisted: save,
+            packageModified: !save,
+            requiresSave: !save,
+            diskWrite: true,
+            undoable: false
+        };
+    } finally {
+        cleanupTemp();
+    }
+}
+
+function snapshotPackageItems(pkg: FairyEditor.FPackage): { [id: string]: { id: string, name: string, type: string, path: string, fileName: string, exported: boolean } } {
+    const map: { [id: string]: { id: string, name: string, type: string, path: string, fileName: string, exported: boolean } } = Object.create(null);
+    if (!pkg || !pkg.items) return map;
+    for (let i = 0; i < pkg.items.Count; i++) {
+        const item = pkg.items.get_Item(i);
+        const id = String(item.id || "");
+        if (!id) continue;
+        map[id] = {
+            id,
+            name: String(item.name || ""),
+            type: String(item.type || ""),
+            path: normalizePackagePath(item.path),
+            fileName: String(item.fileName || item.name || ""),
+            exported: Boolean(item.exported)
+        };
+    }
+    return map;
+}
+
+function diffPackageItemSnapshots(
+    before: { [id: string]: { id: string, name: string, type: string, path: string, fileName: string, exported: boolean } },
+    after: { [id: string]: { id: string, name: string, type: string, path: string, fileName: string, exported: boolean } }
+): { added: any[], removed: any[], changed: any[] } {
+    const added: any[] = [];
+    const removed: any[] = [];
+    const changed: any[] = [];
+    for (const id of Object.keys(after)) {
+        if (!Object.prototype.hasOwnProperty.call(before, id)) {
+            added.push(after[id]);
+        } else {
+            const prev = before[id];
+            const next = after[id];
+            if (prev.name !== next.name || prev.type !== next.type || prev.path !== next.path
+                || prev.fileName !== next.fileName || prev.exported !== next.exported) {
+                changed.push({ id, before: prev, after: next });
+            }
+        }
+    }
+    for (const id of Object.keys(before)) {
+        if (!Object.prototype.hasOwnProperty.call(after, id)) {
+            removed.push(before[id]);
+        }
+    }
+    return { added, removed, changed };
+}
+
+function unloadPackageItemAssets(pkg: FairyEditor.FPackage): number {
+    if (!pkg || !pkg.items) return 0;
+    let count = 0;
+    for (let i = 0; i < pkg.items.Count; i++) {
+        const item = pkg.items.get_Item(i);
+        if (!item || item.type === FairyEditor.FPackageItemType.FOLDER) continue;
+        if (typeof item.UnloadAsset === "function") {
+            try { item.UnloadAsset(); count++; } catch (_) { /* 忽略未加载资源 */ }
+        }
+    }
+    return count;
+}
+
+async function reloadPackage(params: any): Promise<any> {
+    assertKnownKeys(params, ["packageId", "packageName", "unloadAssets", "timeoutMs"], "params");
+    if (!App.project || !App.project.opened)
+        throw new Error("FairyGUI 工程尚未打开");
+    if (params.unloadAssets !== undefined && typeof params.unloadAssets !== "boolean")
+        throw new Error("unloadAssets 必须是布尔值");
+    const timeoutMs = params.timeoutMs === undefined ? 10000 : Number(params.timeoutMs);
+    if (!Number.isFinite(timeoutMs) || timeoutMs < 500 || timeoutMs > 60000)
+        throw new Error("timeoutMs 必须在 500..60000 之间");
+
+    if (App.docView && App.docView.HasUnsavedDocuments && App.docView.HasUnsavedDocuments()) {
+        verificationError("document_dirty", "刷新包列表前请先保存或放弃已修改的打开文档，避免丢失未保存编辑", {});
+    }
+
+    const unloadAssets = params.unloadAssets !== false;
+    const requestedPkgId = params.packageId ? String(params.packageId).trim() : "";
+    const requestedPkgName = params.packageName ? String(params.packageName).trim() : "";
+    const singlePackageMode = Boolean(requestedPkgId || requestedPkgName);
+
+    let beforePkg: FairyEditor.FPackage = null;
+    if (singlePackageMode) {
+        if (requestedPkgId) beforePkg = App.project.GetPackage(requestedPkgId);
+        if (!beforePkg && requestedPkgName) beforePkg = App.project.GetPackageByName(requestedPkgName);
+        if (!beforePkg) {
+            // 允许磁盘上刚新建但尚未被 Editor 识别的包通过 packageName 刷新加载；若磁盘也不存在则拒绝。
+            const diskPkgXml = requestedPkgName && App.project.assetsPath
+                ? IOPath.Combine(IOPath.Combine(App.project.assetsPath, requestedPkgName), "package.xml")
+                : "";
+            if (!diskPkgXml || !IOFile.Exists(diskPkgXml)) {
+                verificationError("package_not_found", `未找到目标包：${requestedPkgName || requestedPkgId}`, {
+                    packageId: requestedPkgId || null,
+                    packageName: requestedPkgName || null
+                });
+            }
+        }
+    }
+
+    let unloadedAssetsCount = 0;
+    const beforeSnapshot = singlePackageMode
+        ? (beforePkg ? (beforePkg.EnsureOpen(), snapshotPackageItems(beforePkg)) : Object.create(null))
+        : null;
+
+    const beforeProjectSnapshots: { [pkgId: string]: { name: string, items: any } } = Object.create(null);
+    if (!singlePackageMode) {
+        for (let i = 0; i < App.project.allPackages.Count; i++) {
+            const p = App.project.allPackages.get_Item(i);
+            p.EnsureOpen();
+            beforeProjectSnapshots[String(p.id)] = { name: String(p.name), items: snapshotPackageItems(p) };
+            if (unloadAssets) unloadedAssetsCount += unloadPackageItemAssets(p);
+        }
+    } else if (beforePkg && unloadAssets) {
+        unloadedAssetsCount += unloadPackageItemAssets(beforePkg);
+    }
+
+    const refresh = await awaitProjectRefresh(timeoutMs);
+    clearAgentHistory();
+
+    if (singlePackageMode) {
+        let afterPkg: FairyEditor.FPackage = null;
+        if (requestedPkgId) afterPkg = App.project.GetPackage(requestedPkgId);
+        if (!afterPkg && requestedPkgName) afterPkg = App.project.GetPackageByName(requestedPkgName);
+        if (!afterPkg && beforePkg) afterPkg = App.project.GetPackage(String(beforePkg.id));
+        if (afterPkg) afterPkg.EnsureOpen();
+        const afterSnapshot = afterPkg ? snapshotPackageItems(afterPkg) : Object.create(null);
+        const diff = diffPackageItemSnapshots(beforeSnapshot, afterSnapshot);
+        return {
+            scope: "package",
+            packageExists: Boolean(afterPkg),
+            package: afterPkg ? describePackage(afterPkg) : null,
+            itemCountBefore: Object.keys(beforeSnapshot).length,
+            itemCountAfter: Object.keys(afterSnapshot).length,
+            added: diff.added,
+            removed: diff.removed,
+            changed: diff.changed,
+            unloadedAssetsCount,
+            refreshMode: refresh.mode,
+            reloadedPackages: refresh.reloadedPackages,
+            elapsedMs: refresh.elapsedMs,
+            note: "底层调用 FairyGUI Editor 原生 App.RefreshProject() 刷新工程包列表并回读目标包最新内存项。"
+        };
+    }
+
+    const packageDiffs: any[] = [];
+    const seenIds = new Set<string>();
+    for (let i = 0; i < App.project.allPackages.Count; i++) {
+        const p = App.project.allPackages.get_Item(i);
+        p.EnsureOpen();
+        const pid = String(p.id);
+        seenIds.add(pid);
+        const prev = beforeProjectSnapshots[pid];
+        const nextItems = snapshotPackageItems(p);
+        const diff = diffPackageItemSnapshots(prev ? prev.items : Object.create(null), nextItems);
+        packageDiffs.push({
+            id: pid,
+            name: String(p.name),
+            itemCountBefore: prev ? Object.keys(prev.items).length : 0,
+            itemCountAfter: Object.keys(nextItems).length,
+            addedCount: diff.added.length,
+            removedCount: diff.removed.length,
+            changedCount: diff.changed.length,
+            added: diff.added,
+            removed: diff.removed,
+            changed: diff.changed
+        });
+    }
+    const removedPackages: Array<{ id: string, name: string }> = [];
+    for (const pid of Object.keys(beforeProjectSnapshots)) {
+        if (!seenIds.has(pid)) removedPackages.push({ id: pid, name: beforeProjectSnapshots[pid].name });
+    }
+    return {
+        scope: "project",
+        packageCountBefore: Object.keys(beforeProjectSnapshots).length,
+        packageCountAfter: App.project.allPackages.Count,
+        packages: packageDiffs,
+        removedPackages,
+        unloadedAssetsCount,
+        refreshMode: refresh.mode,
+        reloadedPackages: refresh.reloadedPackages,
+        elapsedMs: refresh.elapsedMs,
+        note: "底层调用 FairyGUI Editor 原生 App.RefreshProject() 刷新全工程包资源列表。"
+    };
+}
+
 function normalizeFramePaths(value: any): string[] {
     if (!Array.isArray(value) || value.length === 0)
         throw new Error("framePaths 必须是至少包含一帧的绝对图片路径数组");
@@ -7684,6 +8485,8 @@ function handleCommand(request: AgentRequest): any {
         import_font: true,
         create_button: true,
         import_sound: true,
+        import_spine: true,
+        reload_package: true,
         create_movieclip: true,
         update_movieclip: true,
         remove_movieclip: true,
@@ -7858,6 +8661,12 @@ function handleCommand(request: AgentRequest): any {
 
         case "import_sound":
             return importSound(params);
+
+        case "import_spine":
+            return importSpine(params);
+
+        case "reload_package":
+            return reloadPackage(params);
 
         case "create_movieclip":
             return createMovieClip(params);
