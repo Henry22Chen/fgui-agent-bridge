@@ -229,6 +229,49 @@ def fgui_move_resource(
 
 
 @mcp.tool()
+def fgui_copy_resource(
+    url: str | None = None,
+    package_name: str | None = None,
+    item_name: str | None = None,
+    item_path: str | None = None,
+    item_id: str | None = None,
+    target_package: str | None = None,
+    target_folder: str | None = None,
+    target_name: str | None = None,
+    create_folders: bool = True,
+    conflict_policy: Literal["error", "auto_rename", "skip", "replace"] = "error",
+    dependency_mode: Literal["selection", "same_package_unexported", "same_package"] = "same_package_unexported",
+    exported: bool | None = None,
+    save: bool = True,
+    timeout_seconds: float = 120,
+) -> dict[str, Any]:
+    """克隆 FairyGUI 包内组件或资源（支持同包复制与跨包整组件克隆），保留源包资源和既有引用不变。
+
+    跨包克隆默认 dependency_mode="same_package_unexported"，会自动携带未导出的同包私有依赖并重写克隆体内部引用；
+    同包克隆仅复制主资源并保留同包引用（不支持 replace）。target_folder 省略时同包默认留在源目录、跨包默认放到根目录 "/"。
+    默认 save=true 立即保存目标包 package.xml 并回读校验目标落盘与源包完好；不支持 Agent undo。存在未保存打开文档时默认拒绝。
+    """
+    if timeout_seconds <= 0 or timeout_seconds > 1800:
+        raise ValueError("timeout_seconds 必须在 0 到 1800 之间")
+    params: dict[str, Any] = {
+        **_resource_target(url, package_name, item_name, item_path, item_id),
+        "createFolders": create_folders,
+        "conflictPolicy": conflict_policy,
+        "dependencyMode": dependency_mode,
+        "save": save,
+    }
+    if target_package and target_package.strip():
+        params["targetPackage"] = target_package.strip()
+    if target_folder is not None:
+        params["targetFolder"] = target_folder
+    if target_name is not None:
+        params["targetName"] = target_name
+    if exported is not None:
+        params["exported"] = exported
+    return _client.call("copy_resource", params, timeout=timeout_seconds)
+
+
+@mcp.tool()
 def fgui_import_image(
     package_name: str,
     source_path: str,
@@ -902,7 +945,7 @@ def fgui_set_text_style(style: dict[str, Any], object_id: str | None = None, obj
 
 @mcp.tool()
 def fgui_verify_document(max_depth: int = 12, object_id: str | None = None, object_path: str | None = None, object_name: str | None = None, expected: dict[str, Any] | None = None, read_xml: bool = True, include_tree: bool | None = None) -> dict[str, Any]:
-    """只读验证 target 的 expected 属性；默认比对磁盘 XML，不保存、不重载。无 expected 时仅返回快照。"""
+    """只读验证 target 的 expected 属性（含 customData、根 remark、文本样式、Loader3D 等）；默认比对磁盘 XML，不保存、不重载。无 expected 时仅返回快照。"""
     params: dict[str, Any] = {"maxDepth": max_depth, "readXml": read_xml}
     if include_tree is not None:
         params["includeTree"] = include_tree
@@ -916,7 +959,7 @@ def fgui_verify_document(max_depth: int = 12, object_id: str | None = None, obje
 
 @mcp.tool()
 def fgui_get_objects(document_url: str, targets: list[dict[str, str]], fields: list[str] | None = None) -> dict[str, Any]:
-    """批量读取根/直属对象的指定字段及 revision；targets 每项仅 id/path/name 之一，空数组仅取 revision。默认读位置尺寸，不展开子树。"""
+    """批量读取根/直属对象的指定字段（含 customData、根 remark 等）及 revision；targets 每项仅 id/path/name 之一，空数组仅取 revision。默认读位置尺寸，不展开子树。"""
     params: dict[str, Any] = {"documentUrl": document_url, "targets": targets}
     if fields is not None:
         params["fields"] = fields
@@ -1215,13 +1258,13 @@ def fgui_set_list_item_resources(settings: dict[str, Any], object_id: str | None
 
 @mcp.tool()
 def fgui_get_container_settings() -> dict[str, Any]:
-    """读取当前根组件的四边 margin、min/max Width/Height 和 hitTestSourceId，另返回当前尺寸与视口。0 表示未设置尺寸限制。"""
+    """读取当前根组件的四边 margin、min/max Width/Height、hitTestSourceId、customData 与 remark（FairyGUI 根组件自定义数据统一存储在 XML remark 属性，运行时对应 baseUserData），另返回当前尺寸与视口。0 表示未设置尺寸限制。"""
     return _client.call("get_container_settings")
 
 
 @mcp.tool()
 def fgui_set_container_settings(settings: dict[str, Any], save: bool = False) -> dict[str, Any]:
-    """编辑当前根定义：margin={left?,right?,top?,bottom?} 为整数边距，minWidth/maxWidth/minHeight/maxHeight 为非负整数（0 不限制）。
+    """编辑当前根定义：margin={left?,right?,top?,bottom?} 为整数边距，minWidth/maxWidth/minHeight/maxHeight 为非负整数（0 不限制），customData/remark 为字符串（空串清除；根节点统一写入 XML remark 属性即运行时 baseUserData，两者同传须一致）。
 
     hitTestSourceId 引用直属 Image/非空 Graph，空串清除；命中区域、mask 与 opaque 独立，不改对象 touchable。
     省略字段保持，非法 min/max 写前拒绝；默认不保存，save=true 保存整个组件并回读，无完整结构撤销。

@@ -88,6 +88,8 @@ BUTTON_CAPABILITIES = frozenset({"get_button_settings", "set_button_settings", "
 VISUAL_CAPABILITIES = frozenset({"get_graph_settings", "set_graph_settings", "get_image_display", "set_image_display", "get_filter_settings", "set_filter_settings"})
 RESOURCE_MOVE_CAPABILITIES = frozenset({"move_resource"})
 PACKAGE_CREATE_CAPABILITIES = frozenset({"create_package"})
+RESOURCE_COPY_CAPABILITIES = frozenset({"copy_resource"})
+ROOT_CUSTOM_DATA_FIELDS = frozenset({"customData", "remark"})
 
 
 class BridgeError(RuntimeError):
@@ -261,6 +263,27 @@ class BridgeClient:
         if action == "apply_batch" and isinstance((params or {}).get("operations"), list):
             requested.update(op.get("action") for op in params["operations"] if isinstance(op, dict) and isinstance(op.get("action"), str))
         list_operations = (params or {}).get("operations", []) if action == "apply_batch" else [{"action": action, "params": params or {}}]
+        missing = (requested & RESOURCE_COPY_CAPABILITIES) - set(status.get("capabilities", []))
+        if missing:
+            raise BridgeError(f"FairyGUI Agent Bridge 缺少资源克隆能力：{', '.join(sorted(missing))}，请同步并重新加载 0.21.4 或更高版本插件。")
+        root_meta_required: set[str] = set()
+        for op in list_operations:
+            if not isinstance(op, dict) or not isinstance(op.get("params"), dict):
+                continue
+            op_action, fields = op.get("action"), op["params"]
+            if op_action == "get_objects" and isinstance(fields.get("fields"), list) and (ROOT_CUSTOM_DATA_FIELDS & set(fields["fields"])):
+                root_meta_required.add("root_custom_data")
+            if op_action == "set_container_settings" and isinstance(fields.get("settings"), dict) and (ROOT_CUSTOM_DATA_FIELDS & fields["settings"].keys()):
+                root_meta_required.add("root_custom_data")
+            if op_action == "set_properties" and isinstance(fields.get("properties"), dict) and "remark" in fields["properties"]:
+                root_meta_required.add("root_custom_data")
+            if op_action == "set_property" and fields.get("property") == "remark":
+                root_meta_required.add("root_custom_data")
+            if op_action == "verify_document" and isinstance(fields.get("expected"), dict) and (ROOT_CUSTOM_DATA_FIELDS & fields["expected"].keys()):
+                root_meta_required.add("root_custom_data")
+        missing = root_meta_required - set(status.get("capabilities", []))
+        if missing:
+            raise BridgeError(f"FairyGUI Agent Bridge 缺少组件 customData/remark 读写验证能力：{', '.join(sorted(missing))}，请同步并重新加载 0.21.4 或更高版本插件。")
         missing = (requested & PACKAGE_CREATE_CAPABILITIES) - set(status.get("capabilities", []))
         if missing:
             raise BridgeError(f"FairyGUI Agent Bridge 缺少创建包能力：{', '.join(sorted(missing))}，请同步并重新加载 0.21.3 或更高版本插件。")

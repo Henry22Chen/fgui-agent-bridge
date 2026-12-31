@@ -11,7 +11,7 @@ const IOSearchOption = CS.System.IO.SearchOption;
 const App = FairyEditor.App;
 const previousRunInBackground = UnityEngine.Application.runInBackground;
 UnityEngine.Application.runInBackground = true;
-const BRIDGE_VERSION = "0.21.3";
+const BRIDGE_VERSION = "0.21.4";
 const PROTOCOL_VERSION = "2.0";
 const POLL_INTERVAL_FRAMES = 6;
 const STATUS_MIN_INTERVAL_MS = 1000;
@@ -1905,7 +1905,7 @@ function writeStatus() {
             "get_graph_settings", "set_graph_settings", "get_image_display", "set_image_display", "get_filter_settings", "set_filter_settings",
             "get_relations", "add_relation", "remove_relation", "get_loader", "set_loader",
             "create_loader3d", "loader3d_layout", "controller_page_remarks", "convert_object",
-            "move_resource", "create_package"
+            "move_resource", "create_package", "copy_resource", "root_custom_data"
         ]
     };
     // 每个实例独立写入心跳和队列；旧窗口不能覆盖目标实例的身份或抢走指令。
@@ -2442,7 +2442,8 @@ function packageXmlResourceMap(pkg) {
             tag: String(node.name || ""),
             id,
             name: String(node.GetAttribute("name") || ""),
-            path: normalizePackagePath(node.GetAttribute("path") || "/")
+            path: normalizePackagePath(node.GetAttribute("path") || "/"),
+            exported: String(node.GetAttribute("exported") || "").toLowerCase() === "true"
         };
     }
     return entries;
@@ -3096,6 +3097,515 @@ function moveResource(params) {
         });
     }
 }
+function buildFileNameWithSourceExt(item, targetName) {
+    const baseName = String(item.name || "");
+    const rawFileName = String(item.fileName || baseName);
+    const ext = rawFileName.length > baseName.length && rawFileName.toLowerCase().indexOf(baseName.toLowerCase()) === 0
+        ? rawFileName.slice(baseName.length)
+        : String(IOPath.GetExtension(rawFileName) || "");
+    return `${targetName}${ext}`;
+}
+function findUniqueCopyName(pkg, firstFolderPath, secondFolderPath, baseName, sourceItem) {
+    for (let index = 1; index <= 9999; index++) {
+        const candidateName = `${baseName}_${index}`;
+        const candidateFileName = buildFileNameWithSourceExt(sourceItem, candidateName);
+        if (!findConflictingItemInFolder(pkg, firstFolderPath, candidateName, candidateFileName, null)
+            && !findConflictingItemInFolder(pkg, secondFolderPath, candidateName, candidateFileName, null))
+            return candidateName;
+    }
+    throw new Error(`无法为克隆资源生成唯一名称：${baseName}`);
+}
+function normalizeCopyDependencyMode(value) {
+    const mode = String(value === undefined || value === null || value === "" ? "same_package_unexported" : value).toLowerCase();
+    if (mode !== "selection" && mode !== "same_package_unexported" && mode !== "same_package")
+        throw new Error(`未知克隆依赖模式：${mode}，仅支持 selection、same_package_unexported 或 same_package`);
+    return mode;
+}
+function verifyPackageXmlCopyEntry(pkg, item, expectedPath, xmlMap, expectedExported) {
+    verifyPackageXmlMoveEntry(pkg, item, expectedPath, xmlMap);
+    if (expectedExported !== undefined) {
+        const entry = xmlMap[String(item.id)];
+        if (entry.exported !== expectedExported)
+            throw new Error(`包 ${pkg.name} 的 package.xml exported 标记与预期不一致：预期 ${expectedExported}，实际 ${entry.exported}`);
+    }
+}
+/** 克隆包内组件或资源（同包使用 DuplicateItem，跨包使用 CopyHandler isMove=false），保留源资源与既有引用。 */
+function copyResource(params) {
+    assertKnownKeys(params, [
+        "url", "packageId", "packageName", "itemId", "itemName", "itemPath",
+        "targetFolder", "targetPackage", "targetPackageId", "targetName",
+        "createFolders", "conflictPolicy", "dependencyMode", "exported", "save"
+    ], "params");
+    if (params.targetFolder !== undefined && typeof params.targetFolder !== "string")
+        throw new Error("targetFolder 必须是字符串（包根目录请传 \"/\" 或空串）");
+    for (const key of ["createFolders", "save"]) {
+        if (params[key] !== undefined && typeof params[key] !== "boolean")
+            throw new Error(`${key} 必须是布尔值`);
+    }
+    if (params.exported !== undefined && typeof params.exported !== "boolean")
+        throw new Error("exported 必须是布尔值");
+    let targetName = null;
+    if (params.targetName !== undefined && params.targetName !== null) {
+        if (typeof params.targetName !== "string")
+            throw new Error("targetName 必须是字符串");
+        targetName = validateResourceName(params.targetName, "targetName");
+    }
+    const createFolders = params.createFolders !== false;
+    const save = params.save !== false;
+    const conflictPolicy = normalizeMoveConflictPolicy(params.conflictPolicy);
+    const dependencyMode = normalizeCopyDependencyMode(params.dependencyMode);
+    let item;
+    try {
+        item = resolveItem(params);
+    }
+    catch (error) {
+        verificationError("resource_not_found", String(error), {});
+    }
+    const sourcePkg = item.owner;
+    if (!sourcePkg)
+        verificationError("invalid_copy_target", "资源缺少所属包信息", {});
+    sourcePkg.EnsureOpen();
+    if (item.isRoot || item.isBranchRoot || item === sourcePkg.rootItem)
+        verificationError("invalid_copy_target", "不允许克隆包根目录或分支根目录", { url: item.GetURL() });
+    if (item.branch)
+        verificationError("unsupported_resource_type", "暂不支持克隆分支资源", { url: item.GetURL(), branch: item.branch });
+    if (String(item.type) === String(FairyEditor.FPackageItemType.FOLDER))
+        verificationError("unsupported_resource_type", "暂不支持克隆文件夹，请直接克隆具体组件或资源", { url: item.GetURL() });
+    const targetPkg = resolveTargetPackageForMove(params, sourcePkg);
+    const isCrossPackage = String(sourcePkg.id) !== String(targetPkg.id);
+    const sourcePath = normalizePackagePath(item.path);
+    const targetPath = params.targetFolder === undefined
+        ? (isCrossPackage ? "/" : sourcePath)
+        : normalizePackagePath(params.targetFolder);
+    // 脏文档守卫：确保源组件与被引用资源均已落盘，避免克隆出过期副本或触发意外重载。
+    if (App.docView && App.docView.HasUnsavedDocuments && App.docView.HasUnsavedDocuments()) {
+        verificationError("document_dirty", "当前存在未保存的打开文档，请先保存或放弃后再克隆资源", {});
+    }
+    if (App.docView && App.docView.FindDocument) {
+        const openDoc = App.docView.FindDocument(item.GetURL());
+        if (openDoc && openDoc.isModified) {
+            verificationError("document_dirty", `待克隆资源存在未保存的打开文档，请先保存或放弃后再克隆：${item.name}`, {
+                url: item.GetURL(),
+                documentTitle: openDoc.displayTitle || item.name
+            });
+        }
+    }
+    const targetFolderExists = targetPath === "/" ? targetPkg.rootItem : targetPkg.GetItemByPath(targetPath);
+    if (targetPath !== "/") {
+        if (targetFolderExists && String(targetFolderExists.type) !== String(FairyEditor.FPackageItemType.FOLDER))
+            throw new Error(`包 ${targetPkg.name} 中的目标路径不是目录：${targetPath}`);
+        if (!targetFolderExists && !createFolders)
+            verificationError("folder_not_found", `包 ${targetPkg.name} 中不存在目标目录：${targetPath}`, { targetPackage: targetPkg.name, targetFolder: targetPath });
+    }
+    const sourceSummary = describeItem(item);
+    const sourceUrl = String(item.GetURL());
+    const sourceDiskPath = resolveItemDiskPath(sourcePkg, item);
+    const desiredPrimaryName = targetName || String(item.name || "");
+    const desiredPrimaryFileName = buildFileNameWithSourceExt(item, desiredPrimaryName);
+    if (!isCrossPackage) {
+        if (conflictPolicy === "replace")
+            throw new Error("同包克隆不支持 conflictPolicy=replace（可能破坏已有资源引用）；请使用 error、skip 或 auto_rename");
+        const conflict = findConflictingItemInFolder(sourcePkg, targetPath, desiredPrimaryName, desiredPrimaryFileName, null);
+        if (conflict) {
+            if (conflictPolicy === "error") {
+                verificationError("resource_conflict", `目标目录 ${targetPath} 已存在同名资源：${conflict.name}`, {
+                    targetPackage: sourcePkg.name,
+                    targetFolder: targetPath,
+                    conflict: describeItem(conflict)
+                });
+            }
+            if (conflictPolicy === "skip") {
+                return {
+                    operation: "skipped",
+                    mode: "same_package",
+                    changed: false,
+                    skipped: true,
+                    reason: "target_conflict",
+                    conflict: describeItem(conflict),
+                    autoRenamed: false,
+                    sourceUrl,
+                    newUrl: sourceUrl,
+                    sourcePackage: String(sourcePkg.name),
+                    targetPackage: String(sourcePkg.name),
+                    sourceFolder: sourcePath,
+                    targetFolder: targetPath,
+                    dependencyMode: "selection",
+                    source: sourceSummary,
+                    created: null,
+                    copiedItems: [],
+                    saved: false,
+                    persisted: true,
+                    savedPackages: [],
+                    packageModified: false,
+                    requiresSave: false,
+                    diskWrite: false,
+                    undoable: false
+                };
+            }
+        }
+        const finalName = conflict && conflictPolicy === "auto_rename"
+            ? findUniqueCopyName(sourcePkg, sourcePath, targetPath, desiredPrimaryName, item)
+            : desiredPrimaryName;
+        const autoRenamed = finalName !== desiredPrimaryName;
+        let mutated = false;
+        let cloned = null;
+        try {
+            if (targetPath !== "/" && !targetFolderExists)
+                sourcePkg.EnsurePathExists(targetPath, true);
+            clearAgentHistory();
+            if (targetPath === sourcePath) {
+                mutated = true;
+                cloned = sourcePkg.DuplicateItem(item, finalName);
+            }
+            else {
+                // DuplicateItem 固定在源目录生成副本；若最终名称在源目录已占用，先用临时唯一名生成再移入目标目录改名。
+                const finalFileName = buildFileNameWithSourceExt(item, finalName);
+                const needsTempName = Boolean(findConflictingItemInFolder(sourcePkg, sourcePath, finalName, finalFileName, null));
+                const initialName = needsTempName
+                    ? findUniqueCopyName(sourcePkg, sourcePath, targetPath, finalName, item)
+                    : finalName;
+                mutated = true;
+                cloned = sourcePkg.DuplicateItem(item, initialName);
+                if (!cloned)
+                    throw new Error(`同包克隆未返回新资源：${item.name}`);
+                sourcePkg.MoveItem(cloned, targetPath);
+                if (needsTempName)
+                    sourcePkg.RenameItem(cloned, finalName);
+            }
+            if (!cloned)
+                throw new Error(`同包克隆未返回新资源：${item.name}`);
+            if (params.exported !== undefined)
+                cloned.exported = params.exported;
+            markPackageChanged(sourcePkg);
+            const actualPath = normalizePackagePath(cloned.path);
+            if (actualPath !== targetPath)
+                throw new Error(`克隆后资源路径未更新：预期 ${targetPath}，实际 ${actualPath}`);
+            const savedPackages = [];
+            if (save) {
+                sourcePkg.Save();
+                savedPackages.push(String(sourcePkg.name));
+                const xmlMap = packageXmlResourceMap(sourcePkg);
+                verifyPackageXmlCopyEntry(sourcePkg, cloned, targetPath, xmlMap, params.exported);
+                const clonedDiskPath = resolveItemDiskPath(sourcePkg, cloned);
+                if (!IOFile.Exists(clonedDiskPath))
+                    throw new Error(`克隆后目标文件不存在：${clonedDiskPath}`);
+                if (!sourcePkg.GetItem(sourceSummary.id) || !xmlMap[sourceSummary.id] || !IOFile.Exists(sourceDiskPath))
+                    throw new Error(`同包克隆后源资源完整性校验失败：${sourceSummary.name}`);
+            }
+            const created = describeItem(cloned);
+            const newUrl = String(cloned.GetURL());
+            return {
+                operation: "copied",
+                mode: "same_package",
+                changed: true,
+                skipped: false,
+                autoRenamed,
+                sourceUrl,
+                newUrl,
+                sourcePackage: String(sourcePkg.name),
+                targetPackage: String(sourcePkg.name),
+                sourceFolder: sourcePath,
+                targetFolder: targetPath,
+                dependencyMode: "selection",
+                source: sourceSummary,
+                created,
+                copiedItems: [{
+                        sourceId: sourceSummary.id,
+                        newId: String(cloned.id),
+                        name: String(cloned.name),
+                        type: String(cloned.type),
+                        isSource: true,
+                        sourceUrl,
+                        newUrl,
+                        sourcePath,
+                        newPath: actualPath,
+                        skipped: false,
+                        autoRenamed
+                    }],
+                saved: save,
+                persisted: save,
+                savedPackages,
+                packageModified: !save,
+                requiresSave: !save,
+                diskWrite: true,
+                undoable: false,
+                note: "同包克隆使用原生 DuplicateItem 仅复制主资源并保留同包依赖引用；源资源不受影响。"
+            };
+        }
+        catch (error) {
+            if (error && error.code)
+                throw error;
+            verificationError("persistence_failed", String(error), {
+                scope: "copy_resource",
+                mode: "same_package",
+                source: sourceSummary,
+                created: cloned ? describeItem(cloned) : null,
+                mutationMayHaveOccurred: mutated,
+                diskState: "unknown",
+                rollbackAttempted: false
+            });
+        }
+    }
+    // 跨包克隆：使用 FairyGUI 原生 CopyHandler(..., isMove=false) 复制主资源及所选依赖，不改动源包与外部引用。
+    const CopyHandlerType = FairyEditor.CopyHandler;
+    if (!CopyHandlerType)
+        verificationError("unsupported_host_api", "当前 FairyGUI Editor 宿主未提供 CopyHandler 跨包克隆接口", {});
+    const seekLevelEnum = FairyEditor.DependencyQuery && FairyEditor.DependencyQuery.SeekLevel;
+    const seekLevelMap = {
+        selection: seekLevelEnum && seekLevelEnum.SELECTION !== undefined ? seekLevelEnum.SELECTION : 0,
+        same_package_unexported: seekLevelEnum && seekLevelEnum.SAME_PACKAGE_BUT_NOT_EXPORTED !== undefined ? seekLevelEnum.SAME_PACKAGE_BUT_NOT_EXPORTED : 1,
+        same_package: seekLevelEnum && seekLevelEnum.SAME_PACKAGE !== undefined ? seekLevelEnum.SAME_PACKAGE : 2
+    };
+    const overrideEnum = CopyHandlerType.OverrideOption || {};
+    const renameOption = overrideEnum.RENAME !== undefined ? overrideEnum.RENAME : 0;
+    const overrideMap = {
+        error: renameOption,
+        auto_rename: renameOption,
+        replace: overrideEnum.REPLACE !== undefined ? overrideEnum.REPLACE : 1,
+        skip: overrideEnum.SKIP !== undefined ? overrideEnum.SKIP : 2
+    };
+    const ItemListType = puerts.$generic(CS.System.Collections.Generic.List$1, FairyEditor.FPackageItem);
+    const sourceList = new ItemListType();
+    sourceList.Add(item);
+    const handler = new CopyHandlerType();
+    handler.InitWithItems(sourceList, targetPkg, targetPath, seekLevelMap[dependencyMode]);
+    const plannedItems = [];
+    const depList = handler.resultList;
+    if (depList) {
+        for (let i = 0; i < depList.Count; i++) {
+            const dep = depList.get_Item(i);
+            if (!dep || !dep.item)
+                continue;
+            const depItem = dep.item;
+            const depTargetPath = normalizePackagePath(dep.targetPath || targetPath);
+            plannedItems.push({
+                item: depItem,
+                isSource: Boolean(dep.isSource) || String(depItem.id) === String(item.id),
+                oldId: String(depItem.id),
+                oldUrl: String(depItem.GetURL()),
+                oldPath: normalizePackagePath(depItem.path),
+                targetPath: depTargetPath,
+                name: String(depItem.name || ""),
+                fileName: String(depItem.fileName || depItem.name || ""),
+                type: String(depItem.type || ""),
+                oldDiskPath: resolveItemDiskPath(depItem.owner || sourcePkg, depItem)
+            });
+        }
+    }
+    if (!plannedItems.length) {
+        plannedItems.push({
+            item,
+            isSource: true,
+            oldId: String(item.id),
+            oldUrl: sourceUrl,
+            oldPath: sourcePath,
+            targetPath,
+            name: String(item.name || ""),
+            fileName: String(item.fileName || item.name || ""),
+            type: String(item.type || ""),
+            oldDiskPath: sourceDiskPath
+        });
+    }
+    const customPrimaryNameDiffers = Boolean(targetName && targetName.toLowerCase() !== String(item.name || "").toLowerCase());
+    const sourceNameShadowConflict = customPrimaryNameDiffers
+        ? findConflictingItemInFolder(targetPkg, targetPath, String(item.name || ""), String(item.fileName || item.name || ""), null)
+        : null;
+    const conflicts = [];
+    const conflictByOldId = Object.create(null);
+    for (const plan of plannedItems) {
+        const checkName = plan.isSource ? desiredPrimaryName : plan.name;
+        const checkFileName = plan.isSource ? desiredPrimaryFileName : plan.fileName;
+        const existing = findConflictingItemInFolder(targetPkg, plan.targetPath, checkName, checkFileName, null);
+        if (existing) {
+            conflictByOldId[plan.oldId] = existing;
+            conflicts.push({
+                sourceUrl: plan.oldUrl,
+                sourceName: checkName,
+                targetFolder: plan.targetPath,
+                existing: describeItem(existing)
+            });
+        }
+    }
+    if (customPrimaryNameDiffers && conflictPolicy === "replace" && (conflictByOldId[String(item.id)] || sourceNameShadowConflict)) {
+        throw new Error("指定不同于源名的 targetName 且目标目录存在重名资源时，不支持 conflictPolicy=replace；请使用 error、auto_rename 或 skip");
+    }
+    const hasConflict = conflicts.length > 0 || (!customPrimaryNameDiffers && Number(handler.existsItemCount || 0) > 0);
+    if (hasConflict && conflictPolicy === "error") {
+        verificationError("resource_conflict", `目标包 ${targetPkg.name} 中已存在同名资源，拒绝跨包克隆`, {
+            targetPackage: targetPkg.name,
+            targetFolder: targetPath,
+            existsItemCount: Number(handler.existsItemCount || 0),
+            conflicts
+        });
+    }
+    if (conflictPolicy === "skip" && plannedItems.length === 1 && conflictByOldId[String(item.id)]) {
+        return {
+            operation: "skipped",
+            mode: "cross_package",
+            changed: false,
+            skipped: true,
+            reason: "target_conflict",
+            conflict: describeItem(conflictByOldId[String(item.id)]),
+            autoRenamed: false,
+            sourceUrl,
+            newUrl: sourceUrl,
+            sourcePackage: String(sourcePkg.name),
+            targetPackage: String(targetPkg.name),
+            sourceFolder: sourcePath,
+            targetFolder: targetPath,
+            dependencyMode,
+            source: sourceSummary,
+            created: null,
+            copiedItems: [],
+            saved: false,
+            persisted: true,
+            savedPackages: [],
+            packageModified: false,
+            requiresSave: false,
+            diskWrite: false,
+            undoable: false
+        };
+    }
+    const finalPrimaryName = customPrimaryNameDiffers
+        ? (conflictByOldId[String(item.id)] && conflictPolicy === "auto_rename"
+            ? findUniqueCopyName(targetPkg, targetPath, targetPath, desiredPrimaryName, item)
+            : desiredPrimaryName)
+        : desiredPrimaryName;
+    const existingTargetIds = new Set();
+    for (let i = 0; i < targetPkg.items.Count; i++)
+        existingTargetIds.add(String(targetPkg.items.get_Item(i).id));
+    let mutated = false;
+    try {
+        if (targetPath !== "/" && !targetFolderExists)
+            targetPkg.EnsurePathExists(targetPath, true);
+        clearAgentHistory();
+        mutated = true;
+        // 若指定了异名 targetName 且目标目录存在与源名同名的无关资源，强制 CopyHandler 用 RENAME 避开它，再将新主副本重命名为目标名。
+        const effectiveOverrideOption = sourceNameShadowConflict ? renameOption : overrideMap[conflictPolicy];
+        handler.Copy(targetPkg, effectiveOverrideOption, false);
+        const addedTargetItems = [];
+        for (let i = 0; i < targetPkg.items.Count; i++) {
+            const candidate = targetPkg.items.get_Item(i);
+            if (!existingTargetIds.has(String(candidate.id)))
+                addedTargetItems.push(candidate);
+        }
+        const matchedNewIds = new Set();
+        const copiedEntries = [];
+        for (const plan of plannedItems) {
+            let matched = null;
+            let createdNew = false;
+            matched = addedTargetItems.find(candidate => !matchedNewIds.has(String(candidate.id))
+                && normalizePackagePath(candidate.path) === plan.targetPath
+                && String(candidate.type) === plan.type
+                && (String(candidate.fileName || candidate.name).toLowerCase() === plan.fileName.toLowerCase()
+                    || String(candidate.name).toLowerCase() === plan.name.toLowerCase())) || null;
+            if (!matched && (conflictPolicy === "auto_rename" || (plan.isSource && sourceNameShadowConflict))) {
+                matched = addedTargetItems.find(candidate => !matchedNewIds.has(String(candidate.id))
+                    && normalizePackagePath(candidate.path) === plan.targetPath
+                    && String(candidate.type) === plan.type) || null;
+            }
+            if (matched) {
+                createdNew = true;
+                matchedNewIds.add(String(matched.id));
+            }
+            else if (conflictPolicy === "replace" || conflictPolicy === "skip") {
+                matched = findConflictingItemInFolder(targetPkg, plan.targetPath, plan.name, plan.fileName, null);
+            }
+            const skipped = conflictPolicy === "skip" && !createdNew && Boolean(conflictByOldId[plan.oldId]);
+            copiedEntries.push({
+                plan,
+                targetItem: matched,
+                createdNew,
+                skipped
+            });
+        }
+        const primaryEntry = copiedEntries.find(entry => entry.plan.oldId === String(item.id)) || copiedEntries[0];
+        if (!primaryEntry || (!primaryEntry.targetItem && !primaryEntry.skipped))
+            throw new Error(`跨包克隆后未在目标包 ${targetPkg.name} 中定位到主资源：${sourceSummary.name}`);
+        const primaryTarget = primaryEntry.targetItem;
+        if (primaryTarget && !primaryEntry.skipped) {
+            if (customPrimaryNameDiffers && String(primaryTarget.name) !== finalPrimaryName)
+                targetPkg.RenameItem(primaryTarget, finalPrimaryName);
+            if (params.exported !== undefined)
+                primaryTarget.exported = params.exported;
+        }
+        targetPkg.SetChanged();
+        App.project.SetChanged();
+        writeStatus();
+        const savedPackages = [];
+        if (save) {
+            targetPkg.Save();
+            savedPackages.push(String(targetPkg.name));
+            const targetXmlMap = packageXmlResourceMap(targetPkg);
+            const sourceXmlMap = packageXmlResourceMap(sourcePkg);
+            for (const entry of copiedEntries) {
+                if (entry.targetItem && !entry.skipped) {
+                    const expectedEntryPath = entry.plan.isSource ? targetPath : normalizePackagePath(entry.targetItem.path);
+                    verifyPackageXmlCopyEntry(targetPkg, entry.targetItem, expectedEntryPath, targetXmlMap, entry.plan.isSource ? params.exported : undefined);
+                    const newDisk = resolveItemDiskPath(targetPkg, entry.targetItem);
+                    if (!IOFile.Exists(newDisk))
+                        throw new Error(`跨包克隆后目标文件不存在：${newDisk}`);
+                }
+                // 确认克隆未删除或破坏源包资源。
+                if (!sourcePkg.GetItem(entry.plan.oldId) || !sourceXmlMap[entry.plan.oldId] || !IOFile.Exists(entry.plan.oldDiskPath))
+                    throw new Error(`跨包克隆后源包资源完整性校验失败：${entry.plan.name}`);
+            }
+        }
+        const created = primaryTarget && !primaryEntry.skipped ? describeItem(primaryTarget) : null;
+        const newUrl = primaryTarget && !primaryEntry.skipped ? String(primaryTarget.GetURL()) : sourceUrl;
+        const copiedItems = copiedEntries.map(entry => ({
+            sourceId: entry.plan.oldId,
+            newId: entry.targetItem ? String(entry.targetItem.id) : null,
+            name: entry.targetItem ? String(entry.targetItem.name) : entry.plan.name,
+            type: entry.plan.type,
+            isSource: entry.plan.isSource,
+            sourceUrl: entry.plan.oldUrl,
+            newUrl: entry.targetItem ? String(entry.targetItem.GetURL()) : entry.plan.oldUrl,
+            sourcePath: entry.plan.oldPath,
+            newPath: entry.targetItem ? normalizePackagePath(entry.targetItem.path) : entry.plan.oldPath,
+            skipped: entry.skipped,
+            autoRenamed: Boolean(entry.targetItem
+                && !entry.skipped
+                && String(entry.targetItem.name) !== (entry.plan.isSource ? desiredPrimaryName : entry.plan.name))
+        }));
+        return {
+            operation: primaryEntry.skipped ? "skipped" : "copied",
+            mode: "cross_package",
+            changed: copiedEntries.some(entry => entry.createdNew || (conflictPolicy === "replace" && !entry.skipped)),
+            skipped: primaryEntry.skipped,
+            autoRenamed: Boolean(primaryTarget && !primaryEntry.skipped && String(primaryTarget.name) !== desiredPrimaryName),
+            sourceUrl,
+            newUrl,
+            sourcePackage: String(sourcePkg.name),
+            targetPackage: String(targetPkg.name),
+            sourceFolder: sourcePath,
+            targetFolder: targetPath,
+            dependencyMode,
+            source: sourceSummary,
+            created,
+            copiedItems,
+            saved: save,
+            persisted: save,
+            savedPackages,
+            packageModified: !save,
+            requiresSave: !save,
+            diskWrite: true,
+            undoable: false
+        };
+    }
+    catch (error) {
+        if (error && error.code)
+            throw error;
+        verificationError("persistence_failed", String(error), {
+            scope: "copy_resource",
+            mode: "cross_package",
+            source: sourceSummary,
+            mutationMayHaveOccurred: mutated,
+            diskState: "unknown",
+            rollbackAttempted: false
+        });
+    }
+}
 function normalizeConflictPolicy(value) {
     const policy = String(value || "error").toLowerCase();
     if (policy !== "error" && policy !== "auto_rename" && policy !== "replace")
@@ -3425,7 +3935,7 @@ const TEXT_BOOLEAN_KEYS = ["bold", "italic", "underline", "strike", "stroke", "s
 const TEXT_COLOR_KEYS = ["color", "strokeColor", "shadowColor"];
 const VERIFIED_TEXT_KEYS = ["font", "fontSize", "color", "align", "vAlign", "autoSize", "lineGap", "letterSpacing", "width", "height", "x", "y",
     "text", "strokeColor", "strokeSize", "shadowColor", "shadowX", "shadowY", "outlineSoftness", "underlaySoftness", "faceDilate"].concat(TEXT_BOOLEAN_KEYS);
-const VERIFIED_KEYS = ["id", "name", "type", "resourceURL"].concat(VERIFIED_TEXT_KEYS, ["animationName", "skinName", "playing", "loop", "frame"]);
+const VERIFIED_KEYS = ["id", "name", "type", "resourceURL", "customData", "remark"].concat(VERIFIED_TEXT_KEYS, ["animationName", "skinName", "playing", "loop", "frame"]);
 function verificationError(code, message, details) {
     const error = new Error(message);
     error.code = code;
@@ -3440,6 +3950,8 @@ function validateExpectations(expected) {
         if (VERIFIED_KEYS.indexOf(key) < 0)
             verificationError("unsupported_property", `不支持验证属性：${key}`, { stage: "input", property: key });
         const value = expected[key];
+        if ((key === "customData" || key === "remark") && typeof value !== "string")
+            verificationError("invalid_argument", `expected.${key} 必须是字符串`, { stage: "input", property: key });
         if (value !== null && typeof value !== "string" && typeof value !== "number" && !((["playing", "loop"].concat(TEXT_BOOLEAN_KEYS)).indexOf(key) >= 0 && typeof value === "boolean"))
             verificationError("invalid_argument", `expected.${key} 必须是字符串、数字或 null`, { stage: "input" });
         if (typeof value === "number" && !Number.isFinite(value))
@@ -3448,8 +3960,16 @@ function validateExpectations(expected) {
     }
     return result;
 }
-function verifiedObjectValues(obj) {
-    const value = { id: obj.id || "", name: obj.name || "", type: String(obj.objectType || "unknown").toLowerCase(), resourceURL: String(obj.objectType).toLowerCase() === "loader" ? (obj.url || null) : (obj.resourceURL || null) };
+function verifiedObjectValues(obj, isRoot = false) {
+    const rootCustom = isRoot ? String(obj.remark || "") : String(obj.customData || "");
+    const value = {
+        id: obj.id || "",
+        name: obj.name || "",
+        type: String(obj.objectType || "unknown").toLowerCase(),
+        resourceURL: String(obj.objectType).toLowerCase() === "loader" ? (obj.url || null) : (obj.resourceURL || null),
+        customData: rootCustom,
+        remark: isRoot ? String(obj.remark || "") : ""
+    };
     const aliases = { vAlign: "verticalAlign", lineGap: "leading" };
     for (const key of VERIFIED_TEXT_KEYS) {
         const property = aliases[key] || key;
@@ -3503,7 +4023,17 @@ function persistedObjectValues(doc, obj) {
     if (!node)
         verificationError("persistence_failed", "XML 中未找到目标对象", { stage: "xml", target: targetSummary(obj, null) });
     const attr = (key) => { const v = node.GetAttribute(key); return v === null || v === undefined ? null : String(v); };
-    const value = { id: attr("id") || "", name: attr("name") || "", type: String(node.name), resourceURL: null };
+    const isRootNode = obj === doc.content;
+    const remarkVal = isRootNode ? (attr("remark") || "") : "";
+    const value = {
+        id: attr("id") || "",
+        name: attr("name") || "",
+        type: String(node.name),
+        resourceURL: null,
+        // FairyGUI 根组件自定义数据统一序列化为 <component remark="...">（运行时 baseUserData）；子对象序列化为 customData="..."。
+        customData: isRootNode ? remarkVal : (attr("customData") || ""),
+        remark: remarkVal
+    };
     if (value.type === "loader3D") {
         value.type = "loader3d";
         value.resourceURL = attr("url") || "";
@@ -3566,7 +4096,7 @@ function persistedObjectValues(doc, obj) {
     return { values: value, file: String(item.file) };
 }
 function verifyObject(doc, obj, expected, readXml) {
-    const editor = compareVerification(expected, verifiedObjectValues(obj), "editor", obj);
+    const editor = compareVerification(expected, verifiedObjectValues(obj, obj === doc.content), "editor", obj);
     let disk = null;
     if (readXml) {
         try {
@@ -4728,6 +5258,7 @@ const writableProperties = {
     tooltips: true,
     blendMode: true,
     customData: true,
+    remark: true,
     notes: true
 };
 function validatePropertyTarget(doc, obj, property) {
@@ -4738,17 +5269,34 @@ function validatePropertyTarget(doc, obj, property) {
     }
     if (property === "opaque" && !isRoot)
         throw new Error("opaque 是组件定义属性，只能对当前文档根组件设置");
+    if (property === "remark" && !isRoot)
+        throw new Error("remark 是组件定义属性，只能对当前文档根组件设置");
 }
-function getWritableProperty(obj, property) {
+function getWritableProperty(doc, obj, property) {
+    const isRoot = obj === doc.content;
     if (property === "opaque")
         return obj.opaque;
+    if (property === "customData")
+        return isRoot ? String(obj.remark || "") : String(obj.customData || "");
+    if (property === "remark")
+        return String(obj.remark || "");
     return obj.GetProperty(property);
 }
-function setWritableProperty(obj, property, value) {
+function setWritableProperty(doc, obj, property, value) {
+    const isRoot = obj === doc.content;
     if (property === "opaque") {
         if (typeof value !== "boolean")
             throw new Error("opaque 只接受布尔值");
         obj.opaque = value;
+        return;
+    }
+    if (property === "customData" || property === "remark") {
+        if (typeof value !== "string")
+            throw new Error(`${property} 只接受字符串，空串清除`);
+        if (isRoot)
+            obj.remark = value;
+        else
+            obj.customData = value;
         return;
     }
     obj.SetProperty(property, value);
@@ -4779,10 +5327,10 @@ function applyAgentHistory(entry, undo) {
     const expected = undo ? entry.after : entry.before;
     const nextValue = undo ? entry.before : entry.after;
     validatePropertyTarget(doc, obj, entry.property);
-    const current = safeValue(getWritableProperty(obj, entry.property));
+    const current = safeValue(getWritableProperty(doc, obj, entry.property));
     if (!valuesEqual(current, expected))
         throw new Error(`对象属性已被其他操作修改，拒绝${undo ? "撤销" : "重做"}：${entry.property}`);
-    setWritableProperty(obj, entry.property, nextValue);
+    setWritableProperty(doc, obj, entry.property, nextValue);
     doc.SetModified(undo ? entry.documentModifiedBefore : true);
     doc.RefreshInspectors();
     return {
@@ -4790,7 +5338,7 @@ function applyAgentHistory(entry, undo) {
         target: { id: obj.id, name: obj.name, type: obj.objectType },
         property: entry.property,
         before: current,
-        after: safeValue(getWritableProperty(obj, entry.property)),
+        after: safeValue(getWritableProperty(doc, obj, entry.property)),
         document: describeDocument(doc)
     };
 }
@@ -5233,27 +5781,59 @@ function applyGeometry(obj, patch) {
 }
 function setProperties(params) {
     const doc = getActiveDocument(), obj = editingTarget(params, [], true);
+    const isRoot = obj === doc.content;
     const spec = {};
     for (const k of Object.keys(writableProperties))
         spec[k] = ["visible", "touchable", "opaque", "grayed", "enabled", "locked", "hideByEditor", "anchor", "useSourceSize"].indexOf(k) >= 0 ? "boolean"
-            : ["name", "text", "icon", "font", "tooltips", "blendMode", "customData", "notes"].indexOf(k) >= 0 ? "string"
+            : ["name", "text", "icon", "font", "tooltips", "blendMode", "customData", "remark", "notes"].indexOf(k) >= 0 ? "string"
                 : ["width", "height"].indexOf(k) >= 0 ? "nonnegative" : "number";
     const text = String(obj.objectType).toLowerCase().indexOf("text") >= 0;
     if (obj.autoSize !== undefined)
         spec.autoSize = text ? ["none", "both", "height", "shrink"] : "boolean";
     const patch = checkedSettings(params.properties, spec);
-    for (const k of Object.keys(patch))
-        if (obj[k] === undefined)
-            verificationError("unsupported_property", `目标对象没有可持久化属性：${k}`, { stage: "input" });
     Object.keys(patch).forEach(k => validatePropertyTarget(doc, obj, k));
+    if (isRoot && patch.customData !== undefined && patch.remark !== undefined && patch.customData !== patch.remark)
+        throw new Error("FairyGUI 组件根节点将自定义数据统一序列化为 remark 属性（运行时 baseUserData），同时传入 customData 与 remark 时两者值必须一致");
+    for (const k of Object.keys(patch))
+        if (obj[k] === undefined && k !== "customData" && k !== "remark")
+            verificationError("unsupported_property", `目标对象没有可持久化属性：${k}`, { stage: "input" });
     validateGeometry(obj, patch);
     const geometry = ["x", "y", "width", "height", "pivotX", "pivotY", "anchor"];
-    const read = () => { const v = {}; Object.keys(patch).forEach(k => v[k] = safeValue(obj[k])); return v; };
-    return editObjectSettings(doc, obj, params, read, patch, () => {
-        for (const k of Object.keys(patch).filter(k => geometry.indexOf(k) < 0))
-            obj[k] = patch[k];
+    const read = () => {
+        const v = {};
+        Object.keys(patch).forEach(k => {
+            if (k === "customData" || k === "remark")
+                v[k] = isRoot ? String(obj.remark || "") : String(obj.customData || "");
+            else
+                v[k] = safeValue(obj[k]);
+        });
+        return v;
+    };
+    const result = editObjectSettings(doc, obj, params, read, patch, () => {
+        for (const k of Object.keys(patch).filter(k => geometry.indexOf(k) < 0)) {
+            if (isRoot && (k === "customData" || k === "remark"))
+                obj.remark = patch[k];
+            else
+                obj[k] = patch[k];
+        }
         applyGeometry(obj, patch);
     });
+    if (params.save === true && (patch.customData !== undefined || patch.remark !== undefined)) {
+        const diskNode = componentXmlNode(doc, obj);
+        const xmlAttr = isRoot ? "remark" : "customData";
+        const expectedValue = patch.remark !== undefined ? patch.remark : patch.customData;
+        const actualDisk = String(diskNode.GetAttribute(xmlAttr) || "");
+        if (actualDisk !== expectedValue)
+            verificationError("persistence_failed", `磁盘 XML 的 ${xmlAttr} 属性与预期不一致：预期 "${expectedValue}"，实际 "${actualDisk}"`, {
+                before: result.before,
+                after: result.after,
+                saved: true,
+                persisted: false,
+                mutationMayHaveOccurred: result.changed,
+                rollbackAttempted: false
+            });
+    }
+    return result;
 }
 function createObject(params) {
     const doc = getActiveDocument(), type = String(params.objectType || "").toLowerCase();
@@ -6483,7 +7063,14 @@ function marginString(value) {
     return [value.top, value.bottom, value.left, value.right].join(",");
 }
 function containerSettings(root) {
-    const result = { margin: marginSettings(root.margin), hitTestSourceId: root.hitTestSource ? String(root.hitTestSource.id) : "" };
+    const rootRemark = String(root.remark || "");
+    const result = {
+        margin: marginSettings(root.margin),
+        hitTestSourceId: root.hitTestSource ? String(root.hitTestSource.id) : "",
+        // FairyGUI 根组件“自定义数据”由原生 FComponent.remark 承载，序列化为 <component remark="...">（运行时 baseUserData）。
+        customData: rootRemark,
+        remark: rootRemark
+    };
     CONTAINER_LIMITS.forEach(key => result[key] = Number(root[key]));
     return result;
 }
@@ -6493,7 +7080,7 @@ function containerViewport(root) {
 /** 根定义的命中区域与 mask/opaque 独立；仅接受可供原生像素或形状检测的直属 Image/非空 Graph。 */
 function setContainerSettings(params) {
     const doc = getActiveDocument(), root = doc.content, before = containerSettings(root);
-    const patch = visualPatch(params.settings, ["margin", "hitTestSourceId", ...CONTAINER_LIMITS]), desired = { ...before };
+    const patch = visualPatch(params.settings, ["margin", "hitTestSourceId", "customData", "remark", ...CONTAINER_LIMITS]), desired = { ...before };
     if (patch.margin !== undefined)
         desired.margin = marginPatch(patch.margin, before.margin);
     for (const key of CONTAINER_LIMITS)
@@ -6502,6 +7089,18 @@ function setContainerSettings(params) {
     for (const axis of ["Width", "Height"])
         if (desired[`max${axis}`] > 0 && desired[`min${axis}`] > desired[`max${axis}`])
             throw new Error(`min${axis} 不能超过非零 max${axis}；0 表示未设置限制`);
+    for (const key of ["customData", "remark"]) {
+        if (patch[key] !== undefined && typeof patch[key] !== "string")
+            throw new Error(`${key} 必须为字符串，空串清除`);
+    }
+    if (patch.customData !== undefined && patch.remark !== undefined && patch.customData !== patch.remark)
+        throw new Error("FairyGUI 组件根节点将自定义数据统一序列化为 remark 属性（运行时 baseUserData），同时传入 customData 与 remark 时两者值必须一致");
+    const hasRootMetaPatch = patch.customData !== undefined || patch.remark !== undefined;
+    if (hasRootMetaPatch) {
+        const nextRootMeta = patch.remark !== undefined ? patch.remark : patch.customData;
+        desired.customData = nextRootMeta;
+        desired.remark = nextRootMeta;
+    }
     let source = root.hitTestSource;
     if (patch.hitTestSourceId !== undefined) {
         if (typeof patch.hitTestSourceId !== "string")
@@ -6521,10 +7120,25 @@ function setContainerSettings(params) {
         }
         if (patch.hitTestSourceId !== undefined)
             root.hitTestSource = source;
+        if (hasRootMetaPatch)
+            root.remark = desired.remark;
         root.UpdateOverflow();
         if (!valuesEqual(containerSettings(root), desired))
             throw new Error("Editor 未接受全部根容器设置");
     });
+    if (params.save === true && hasRootMetaPatch) {
+        const diskNode = componentXmlNode(doc, root);
+        const actualDisk = String(diskNode.GetAttribute("remark") || "");
+        if (actualDisk !== desired.remark)
+            verificationError("persistence_failed", `磁盘 XML 根节点的 remark 属性与预期不一致：预期 "${desired.remark}"，实际 "${actualDisk}"`, {
+                before: result.before,
+                after: result.after,
+                saved: true,
+                persisted: false,
+                mutationMayHaveOccurred: result.changed,
+                rollbackAttempted: false
+            });
+    }
     return { ...result, viewport: containerViewport(root) };
 }
 function scrollSettings(obj) {
@@ -6974,7 +7588,7 @@ function duplicateObjects(params) {
         beforeOrder, afterOrder: childOrder(doc).order, clipboardTouched: false,
         note: "仅复制父文档对象配置，不复制共享资源文件；根控制器/Transition/遮罩/导出属性映射保留原引用，不自动指向克隆。失败保留实际创建结果，无完整结构撤销。" };
 }
-const OBJECT_QUERY_FIELDS = ["x", "y", "width", "height", "scaleX", "scaleY", "pivotX", "pivotY", "anchor", "rotation", "alpha", "visible", "touchable", "opaque", "grayed", "enabled", "text", "icon", "font", "fontSize", "autoSize", "groupId"];
+const OBJECT_QUERY_FIELDS = ["x", "y", "width", "height", "scaleX", "scaleY", "pivotX", "pivotY", "anchor", "rotation", "alpha", "visible", "touchable", "opaque", "grayed", "enabled", "text", "icon", "font", "fontSize", "autoSize", "groupId", "customData", "remark"];
 function getObjects(params) {
     const doc = guardedDocument(params.documentUrl);
     if (!Array.isArray(params.targets) || params.targets.length > 200)
@@ -6986,8 +7600,16 @@ function getObjects(params) {
         validateBatchTarget(target);
         const obj = resolveObject(doc, target);
         requireOwnedEditingTarget(doc, obj, true);
+        const isRoot = obj === doc.content;
         const value = { id: String(obj.id), name: String(obj.name), type: String(obj.objectType) };
-        fields.forEach(field => value[field] = safeValue(obj[field]));
+        fields.forEach(field => {
+            if (field === "customData")
+                value[field] = isRoot ? String(obj.remark || "") : String(obj.customData || "");
+            else if (field === "remark")
+                value[field] = isRoot ? String(obj.remark || "") : null;
+            else
+                value[field] = safeValue(obj[field]);
+        });
         return value;
     });
     return { documentUrl: doc.content.resourceURL, revision: documentRevision(doc), modified: Boolean(doc.isModified), objects };
@@ -7390,6 +8012,7 @@ function handleCommand(request) {
         create_package: true,
         create_component: true,
         move_resource: true,
+        copy_resource: true,
         import_image: true,
         import_font: true,
         create_button: true,
@@ -7626,6 +8249,8 @@ function handleCommand(request) {
             return createComponent(params);
         case "move_resource":
             return moveResource(params);
+        case "copy_resource":
+            return copyResource(params);
         case "import_image":
             return importImage(params);
         case "import_font":
@@ -7689,12 +8314,12 @@ function handleCommand(request) {
             if (!writableProperties[property])
                 throw new Error(`属性不在安全写入白名单中：${property}`);
             validatePropertyTarget(doc, obj, property);
-            const before = safeValue(getWritableProperty(obj, property));
+            const before = safeValue(getWritableProperty(doc, obj, property));
             const documentModifiedBefore = doc.isModified;
-            setWritableProperty(obj, property, params.value);
+            setWritableProperty(doc, obj, property, params.value);
             doc.SetModified(true);
             doc.RefreshInspectors();
-            const after = safeValue(getWritableProperty(obj, property));
+            const after = safeValue(getWritableProperty(doc, obj, property));
             if (!valuesEqual(before, after)) {
                 agentUndoStack.push({
                     documentUrl: doc.docURL,

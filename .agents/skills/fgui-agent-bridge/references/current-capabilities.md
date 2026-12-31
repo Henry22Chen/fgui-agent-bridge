@@ -4,12 +4,12 @@
 
 ## 版本与通道
 
-- Bridge 版本：`0.21.3`（Git 标签 `v0.21.3`）
+- Bridge 版本：`0.21.4`（Git 标签 `v0.21.4`）
 - FairyGUI 插件 ID：`com.fgui.agent-bridge`
 - 代码与安装源：[Henry22Chen/fgui-agent-bridge](https://github.com/Henry22Chen/fgui-agent-bridge)；业务工程只安装插件与 Skill 快照
 - 队列协议：`2.0`
 - FairyGUI Editor 基线：`6.1.4`
-- MCP 工具数：126；`fgui_status`、`fgui_use_project` 和 `fgui_diagnostics` 为 Python 本地能力
+- MCP 工具数：127；`fgui_status`、`fgui_use_project` 和 `fgui_diagnostics` 为 Python 本地能力
 - 传输：MCP stdio；底层为目标工程 `.agent/` 下的本地 JSON 文件队列
 - 实例目录：`.agent/instances/<PID>-<启动时间>/` 内的 `requests`、`processing`、`responses` 和 `status.json`；根目录 `.agent/status.json` 只作诊断快照，`.agent/bridge.log` 为日志
 - Windows 校验插件当前工程路径、`editorProcessId`、`editorProcessStartedAt` 和真实进程 exe；启动时间是 UTC `yyyyMMddHHmmssfffffff` 文本，避免 PID 复用与浮点精度损失
@@ -30,6 +30,7 @@
 | `fgui_open_document` | `package_name`, `item_name` | 打开已有组件文档 |
 | `fgui_create_component` | 包、名称、尺寸、目录、扩展、导出、重名策略 | 新建组件资源 |
 | `fgui_move_resource` | `target_folder`、`url` 或 `package_name`+`item_name/item_path/item_id`、`target_package?`、`create_folders=true`、`conflict_policy=error/auto_rename/skip/replace`、`dependency_mode=selection/same_package_unexported/same_package`、`save=true` | 移动包内资源（同包目录整理或跨包迁移），写前拒绝脏文档/冲突/循环目录，默认保存涉及包 `package.xml` 并做磁盘回读校验 |
+| `fgui_copy_resource` | `url` 或 `package_name`+`item_name/item_path/item_id`、`target_package?`、`target_folder?`、`target_name?`、`create_folders=true`、`conflict_policy=error/auto_rename/skip/replace`、`dependency_mode=same_package_unexported/selection/same_package`、`exported?`、`save=true` | 克隆组件或资源（同包 `DuplicateItem` 或跨包 `CopyHandler isMove=false`），保留源包资源与既有引用，默认保存目标包 `package.xml` 并回读目标与源包完好性 |
 | `fgui_import_image` / `fgui_import_font` / `fgui_import_sound` | 包、绝对路径、目录、名称、冲突策略、导出 | 导入或替换本地资源 |
 | `fgui_create_button` | 包、名称、尺寸、模式、状态图片、目录 | 创建 Common/Check/Radio 标准 Button |
 | `fgui_create_movieclip` | 包、名称、有序 `frame_paths`、FPS、延迟、Swing、目录 | 从本地图片序列创建/替换 MovieClip |
@@ -60,7 +61,7 @@
 | `fgui_get_button_binding` / `fgui_set_button_binding` | target；修改 `settings`, save=false | `controllerName`、`pageId`、`selected`；空控制器名清除绑定 |
 | `fgui_get_list_settings` / `fgui_set_list_settings` | target；修改 `settings`, save=false | 既有布局/选择/发布清空；新增 selectionController、foldInvisibleItems、scrollItemToViewOnClick、treeViewEnabled、indent、clickToExpand，详见[列表与树编辑](list-items.md) |
 | `fgui_get_list_item_resources` / `fgui_set_list_item_resources` | target；修改 `settings={defaultItem?,items?}`, save=false | 默认项/预置项增删重排与覆盖；sourceIndex 保留原项，items.level 支持树前序层级，getter 的 tree.nodes 解释父子/文件夹，详见[列表与树编辑](list-items.md) |
-| `fgui_get_container_settings` / `fgui_set_container_settings` | 当前根，无 target；修改 settings, save=false | margin、min/max Width/Height、hitTestSourceId；尺寸与视口回读，见[容器与滚动](container-scroll.md) |
+| `fgui_get_container_settings` / `fgui_set_container_settings` | 当前根，无 target；修改 settings, save=false | margin、min/max Width/Height、hitTestSourceId、customData/remark（根组件统一落盘为 XML `remark` 即运行时 `baseUserData`）；尺寸与视口回读，见[容器与滚动](container-scroll.md) |
 | `fgui_get_scroll_settings` / `fgui_set_scroll_settings` | target；修改 `settings`, save=false | 根或原生 List：原有 overflow/scroll/分页 flags；新增 scrollBarMargin、clipSoftness、hz/vtScrollBarRes、headerRes/footerRes，见[容器与滚动](container-scroll.md) |
 | `fgui_get_group_settings` / `fgui_set_group_settings` | target；修改 settings, save=false | 分组 advanced、布局和主格设置，详见[Editor 设置](editor-settings.md) |
 | `fgui_get_input_settings` / `fgui_set_input_settings` | target；修改 settings, save=false | InputText 的 promptText、maxLength、restrict、password、keyboardType |
@@ -152,7 +153,7 @@
 - 基础：`status`、`ping`、`project`、`packages`、`items`、`open`、`active`、`tree`、`select`、`set`、`insert`、`remove`
 - 对象结构：`duplicate-objects TARGETS_JSON`、`get-child-order`、`reorder-objects ORDERED_IDS_JSON`、`convert-object`；复制支持偏移/名称/引用策略和多对象别名，转换支持 `--target-resource-url` / `--target-type` 及 `--no-preserve-size`，写入支持 `--save`。
 - 根容器：`get-container-settings`、`set-container-settings SETTINGS_JSON --save`，不带 target。扩展滚动沿用 `get/set-scroll-settings --path root` 或直属 List 定位。
-- 资源：`create-package`、`create-component`、`move-resource`、`create-button`、`import-image`、`import-font`、`import-sound`、`create-movieclip`、`get-movieclip`、`update-movieclip`、`remove-movieclip`、`get-loader3d`、`set-loader3d`、`fix-spine-anchor`
+- 资源：`create-package`、`create-component`、`move-resource`、`copy-resource`、`create-button`、`import-image`、`import-font`、`import-sound`、`create-movieclip`、`get-movieclip`、`update-movieclip`、`remove-movieclip`、`get-loader3d`、`set-loader3d`、`fix-spine-anchor`
 - Transition：`transitions`、`get-transition`、`upsert-transition`、`remove-transition`、`add-transition-item`、`update-transition-item`、`remove-transition-item`
 - 计划与交接：`get-objects`、`apply-batch PLAN.json`、`get-batch-result`、`capture-states`、`begin-external-edit`、`finish-external-edit`、`diagnostics`。批量计划字段使用 Bridge camelCase，全局 --timeout 仍在命令前。
 - 属性与验证：`replace-object-resource`、`get-text-style`、`set-text-style`、`set-properties`、`verify-document`、`capture-document`
@@ -169,7 +170,7 @@
 
 - 兼容基线是 FairyGUI Editor `6.1.4`；其他 6.x 尚未完成真实环境矩阵验证。
 - Loader3D 专用接口支持已有包内 Spine；不包含 DragonBones、SWF、外部 Spine 导入或运行时游戏代码层动画控制。
-- 通用包资源的删除和重命名仍未开放；通用资源移动已通过 `fgui_move_resource` 开放（不支持跨包移动文件夹及分支资源），删除仍只提供带 `force` 和引用检查的 MovieClip 删除。
+- 通用包资源的删除和重命名仍未开放；通用资源移动与克隆已分别通过 `fgui_move_resource`、`fgui_copy_resource` 开放（不支持跨包移动/克隆文件夹及分支资源），删除仍只提供带 `force` 和引用检查的 MovieClip 删除。
 - 不开放跨文档控制器引用自动迁移、自定义 Gear 曲线编辑、动画 timeScale/动画名/皮肤覆盖及跨多层子组件联动；文本样式不支持自动 external reload。
 - Windows Editor 6.1.4 已有隔离实测，未覆盖所有对象/业务组合；不等于业务工程发布和 Unity/设备验收。实现和自动回归入口见 `plugin/` 与 `tests/`；临时验证报告和截图仅本地保存，不纳入 Git。
 

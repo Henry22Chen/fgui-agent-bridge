@@ -114,6 +114,37 @@ def build_parser() -> argparse.ArgumentParser:
     move_resource_parser.add_argument("--no-save", action="store_true", help="移动后不立即保存包登记")
     move_resource_parser.add_argument("--move-timeout", type=float, default=120.0)
 
+    copy_resource_parser = subparsers.add_parser(
+        "copy-resource",
+        help="克隆包内组件或资源（同包复制或跨包克隆），保留源资源与既有引用",
+    )
+    copy_resource_parser.add_argument("--url", help="源资源 ui:// URL（与 --package-name 互斥）")
+    copy_resource_parser.add_argument("--package-name", help="源资源所属包名")
+    copy_selector = copy_resource_parser.add_mutually_exclusive_group()
+    copy_selector.add_argument("--item-name", help="源资源名称（配合 --package-name）")
+    copy_selector.add_argument("--item-path", help="源资源包内路径（配合 --package-name）")
+    copy_selector.add_argument("--item-id", help="源资源 ID（配合 --package-name）")
+    copy_resource_parser.add_argument("--target-package", help="可选：跨包克隆时的目标包名")
+    copy_resource_parser.add_argument("--target-folder", help='可选：目标包内目录，包根目录传 "/" 或空串')
+    copy_resource_parser.add_argument("--target-name", help="可选：克隆后的主资源名称")
+    copy_resource_parser.add_argument("--no-create-folders", action="store_true")
+    copy_resource_parser.add_argument(
+        "--conflict",
+        dest="conflict_policy",
+        choices=("error", "auto_rename", "skip", "replace"),
+        default="error",
+    )
+    copy_resource_parser.add_argument(
+        "--dependency-mode",
+        choices=("selection", "same_package_unexported", "same_package"),
+        default="same_package_unexported",
+    )
+    copy_export = copy_resource_parser.add_mutually_exclusive_group()
+    copy_export.add_argument("--exported", dest="exported_flag", action="store_const", const=True, help="强制设置主克隆资源为导出")
+    copy_export.add_argument("--not-exported", dest="exported_flag", action="store_const", const=False, help="强制设置主克隆资源为不导出")
+    copy_resource_parser.add_argument("--no-save", action="store_true", help="克隆后不立即保存包登记")
+    copy_resource_parser.add_argument("--copy-timeout", type=float, default=120.0)
+
     import_image_parser = subparsers.add_parser("import-image", help="从本地路径导入图片")
     import_image_parser.add_argument("package_name")
     import_image_parser.add_argument("source_path")
@@ -636,6 +667,39 @@ def main() -> int:
             if args.target_package and args.target_package.strip():
                 params["targetPackage"] = args.target_package.strip()
             command_timeout = args.move_timeout
+        elif args.command == "copy-resource":
+            action = "copy_resource"
+            if args.copy_timeout <= 0 or args.copy_timeout > 1800:
+                raise ValueError("--copy-timeout 必须在 0 到 1800 之间")
+            if args.url and args.url.strip():
+                if args.package_name or args.item_name or args.item_path or args.item_id:
+                    raise ValueError("--url 不能与 --package-name/--item-name/--item-path/--item-id 同时提供")
+                target_fields = {"url": args.url.strip()}
+            else:
+                if not args.package_name or not args.package_name.strip():
+                    raise ValueError("必须提供 --url，或 --package-name 与 --item-name/--item-path/--item-id")
+                choices = [("itemName", args.item_name), ("itemPath", args.item_path), ("itemId", args.item_id)]
+                selected = [(key, value.strip()) for key, value in choices if value and value.strip()]
+                if len(selected) != 1:
+                    raise ValueError("使用 --package-name 时，--item-name、--item-path、--item-id 必须且只能提供一个")
+                key, value = selected[0]
+                target_fields = {"packageName": args.package_name.strip(), key: value}
+            params = {
+                **target_fields,
+                "createFolders": not args.no_create_folders,
+                "conflictPolicy": args.conflict_policy,
+                "dependencyMode": args.dependency_mode,
+                "save": not args.no_save,
+            }
+            if args.target_package and args.target_package.strip():
+                params["targetPackage"] = args.target_package.strip()
+            if args.target_folder is not None:
+                params["targetFolder"] = args.target_folder
+            if args.target_name is not None:
+                params["targetName"] = args.target_name
+            if args.exported_flag is not None:
+                params["exported"] = args.exported_flag
+            command_timeout = args.copy_timeout
         elif args.command == "import-image":
             action = "import_image"
             source_path = str(Path(args.source_path).expanduser().resolve())
